@@ -434,66 +434,153 @@ COMMIT;
 
 ---
 
-## 7.2 Deadlock（死锁）
+## 7.2 Preventing Deadlocks with Ordered Locking
 
-例如银行转账：
+### Deadlock 为什么发生？
 
-Transaction A：
+当多个 transaction **以不同顺序获取同一组 locks** 时，可能产生 Deadlock。
 
-```text
-lock Alice
-wait Bob
-```
+例如 Alice 和 Bob 互相转账：
 
-Transaction B：
+<pre>
+Transaction A:
+Lock Alice
+→ Try to lock Bob
+→ WAIT
 
-```text
-lock Bob
-wait Alice
-```
+Transaction B:
+Lock Bob
+→ Try to lock Alice
+→ WAIT
+于是：
 
-形成：
+Transaction A holds Alice → waits for Bob
+Transaction B holds Bob   → waits for Alice
+                ↓
+             DEADLOCK
+</pre>
+两边都拿着对方需要的 lock，同时又等待对方释放，因此形成 circular waiting（循环等待）。
 
-```text
+### 标准解决方法是 Ordered Locking：
+
+所有 transaction 都必须按照一个全局一致、确定性的顺序获取 locks，而不是按照 business logic 的顺序获取。
+
+例如规定：
+
+Always lock by user_id from small → large
+
+如果涉及：
+
+User 123
+User 456
+
+无论谁给谁转账，都必须：
+
+lock 123
+   ↓
+lock 456
+
+而不是：
+
+lock initiator first
+
+例如：
+
+Alice ID = 456
+Bob   ID = 123
+
+Alice → Bob：
+
+lock Bob(123)
+lock Alice(456)
+
+Bob → Alice：
+
+lock Bob(123)
+lock Alice(456)
+
+虽然业务处理方向完全相反，但是 lock acquisition order 永远相同。
+
+这样就破坏了 deadlock 所需要的 circular waiting：
+
+Transaction A: lock 123 → lock 456
+Transaction B: lock 123 → lock 456
+
+如果 A 已经拿到 123：
+
+A: lock 123 → lock 456 → finish → release
+
+B: wait for 123
+                 ↓
+             lock 123
+                 ↓
+             lock 456
+
+B 只是等待，不会形成：
+
 A waits for B
 B waits for A
-```
 
-死锁。
+因此不会形成这个 deadlock cycle。
 
-### 解决方法：Ordered Locking
+### Ordering Rule 本身是什么并不重要
 
-所有 transaction 都按照固定顺序拿锁。
+可以按照：
 
-例如按 user_id 排序：
+user_id ascending
+primary_key ascending
+account_id ascending
+resource_id ascending
 
-```text
-123 first
-456 second
-```
+关键不是选择哪一种，而是：
 
-无论谁给谁转账：
+所有 transaction 必须 globally consistent。
 
-```text
-都先 lock 123
-再 lock 456
-```
+例如：
 
-这样避免 circular waiting。
+sort(resources)
+↓
+acquire locks in sorted order
 
-数据库通常也会自动检测 deadlock：
+千万不要使用：
 
-```text
+lock initiator first
+
+因为不同 transaction 的 initiator 不同，就又可能产生不同的 lock order。
+
+### Ordered Locking ≠ Deadlock 永远不会发生
+
+即使设计了 ordered locking，系统仍然应该：
+
+把 deadlock 当成需要处理的正常 retryable failure，而不是认为它绝对不会发生。
+
+数据库通常有 Deadlock Detection。
+
+如果数据库发现：
+
+Transaction A waits for B
+Transaction B waits for A
+
+形成 cycle，它会：
+
+detect deadlock
+      ↓
 abort one transaction
-```
+      ↓
+allow the other transaction to continue
 
-应用要把 deadlock error 当成：
+被 abort 的 transaction：
 
-```text
-retryable error
-```
+catch deadlock error
+        ↓
+retry transaction
 
----
+所以应用层需要有：
+
+Deadlock Error → Retry
+
+的处理逻辑。
+
 
 # 8. Optimistic Concurrency Control（OCC，乐观并发控制）
 
