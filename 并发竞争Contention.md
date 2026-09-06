@@ -1110,6 +1110,8 @@ robust
 
 > **尽量让这个资源存在一个 authoritative store。**
 
+Whenever possible, keep the contended resource in one authoritative store. Every technique here depends on it. If you need strong consistency under high contention, do everything you can to keep the relevant data in a single database first. Nine times out of ten that's possible. Two situations break the single-home assumption, and both live outside this pattern. If one operation must atomically span multiple services or shards (like a transfer between two sharded accounts), that's a distributed transaction, covered in Multi-step Processes. And if the same record is writable in multiple places at once (multi-leader or leaderless replication), there's no single home to defend, and you're into conflict resolution like last-write-wins, vector clocks, or CRDTs, which is a replication topic beyond our scope here.
+
 例如：
 
 ```text
