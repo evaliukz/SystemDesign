@@ -1189,6 +1189,8 @@ CRDT
 
 ## Case 1：条件可以写进当前 row 的 WHERE
 
+Your check is a predicate on the row you're writing: Use a conditional UPDATE and gate any follow-up work on the affected row count, whether that's a counter decrement, a status flip, or claiming a row. No explicit lock needed since the write is atomic on its own. It's the simplest thing that works, so reach for it first.
+
 例如：
 
 ```text
@@ -1207,6 +1209,8 @@ owner IS NULL
 
 ## Case 2：必须 read → application decide → write，而且 contention 高
 
+You have to read, decide in application code, then write: The check isn't something a WHERE clause can express, like finding an open block of seats or checking a value on another row. Pessimistic locking with FOR UPDATE holds the rows you read across the gap, and it's predictable and easy to reason about. A good default when contention is high.
+
 例如：
 
 ```text
@@ -1222,6 +1226,8 @@ owner IS NULL
 
 ## Case 3：同样是 read-decide-write，但冲突很少
 
+Same read-decide-write, but collisions are rare: Optimistic concurrency. Tag the row with a value that changes on every write, a version counter, a timestamp, or a business value that only moves one way, and retry when your write finds it already moved. Better performance and no blocking when conflicts are infrequent.
+
 使用：
 
 > **Optimistic Concurrency Control**
@@ -1231,6 +1237,8 @@ version + retry。
 ---
 
 ## Case 4：Invariant 跨多个 rows，而且它们不会直接修改同一个 row
+
+Your invariant spans rows that never collide: This is write skew, and the simpler tools miss it because there's no shared row to lock or guard. Reach for SERIALIZABLE isolation so the database catches the conflict, or materialize the invariant onto a single row you can lock.
 
 例如：
 
@@ -1249,6 +1257,8 @@ version + retry。
 ---
 
 ## Case 5：Exclusive hold 必须跨 transaction / wait / external call
+
+The hold has to outlive a single transaction: A distributed lock, for when exclusivity has to span a wait, a call to another service, or several steps, like reserving a seat during checkout. It's also the move for user-facing competitive flows, where a short reservation is as much about UX as correctness.
 
 例如：
 
