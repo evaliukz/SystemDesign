@@ -581,6 +581,12 @@ Deadlock Error → Retry
 
 的处理逻辑。
 
+| Mechanism              | 解决什么？                                               |
+| ---------------------- | --------------------------------------------------- |
+| **Ordered Locking**    | 主动预防 circular waiting / deadlock                    |
+| **Deadlock Detection** | DB 检测已经形成的 deadlock cycle，并 abort 一个 transaction    |
+| **Lock-Wait Timeout**  | 某个 transaction 等一个 lock 太久，即使不一定形成 deadlock，也停止继续等待 |
+
 
 # 8. Optimistic Concurrency Control（OCC，乐观并发控制）
 
