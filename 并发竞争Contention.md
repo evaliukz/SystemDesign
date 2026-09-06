@@ -1396,52 +1396,19 @@ Distributed Transaction
 ## Ride Sharing
 
 司机收到 ride request：
+## Common Interview Scenarios — Contention
 
-```text
-status = pending_request
-```
+| System | 大家在竞争什么？ | 主要问题 | 推荐方案 | 为什么？ | 面试一句话 |
+|---|---|---|---|---|---|
+| **Online Auction** | 同一个 item 的 `current_high_bid` | 多个人同时出价，可能基于相同旧价格更新 | **Optimistic Concurrency Control (OCC)** | Bid 冲突通常在 write 时检测即可；可以把 `current_high_bid` 当作 version，因为 bid 只会上升，不会有 ABA 问题 | Multiple bidders may update the same item concurrently, so I would use OCC and condition the update on the expected current high bid. |
+| **Ticketmaster / Event Booking** | 同一个 `seat` | 两个人同时选 A15；用户付款过程中座位可能被别人抢走 | **Temporary Reservation + Distributed Lock + TTL** | 用户选座后立即 hold，例如 10 分钟，让用户有时间完成 checkout；TTL 到期自动释放 | I would temporarily reserve the selected seat with a 10-minute TTL so the user doesn't lose it during checkout. |
+| **Banking / Payment** | 同一个 account / balance | 多个 transaction 同时修改余额，可能 lost update / overdraft | **Pessimistic Locking or OCC**（单 DB） | 钱必须保证 correctness；同一 DB 内可以通过 row locking 或 version check 协调并发修改 | If the accounts live in one database, I would use row locking or OCC to protect concurrent balance updates. |
+| **Banking 跨 Service / Shard** | 多个 source of truth | 一次转账必须同时修改不同 service / shard | **Distributed Transaction / Multi-step Process** | 这已经不只是“大家抢一个 row”，而是一次 operation 要跨多个 source of truth | Once the transfer spans multiple services or shards, this becomes a distributed transaction problem rather than simple contention. |
+| **Ride Sharing Dispatch** | 同一个 `driver` | 多个 ride request 同时分配给同一个司机 | **Temporary Status Reservation + TTL** | 把司机设成 `pending_request`；例如 10 秒没人响应就自动过期，重新变成可分配 | I would temporarily mark the driver as `pending_request` with an expiration time to prevent multiple simultaneous assignments. |
+| **Flash Sale / Inventory** | 同一个商品的 `inventory` | 大量用户同时抢有限库存，可能 oversell | **OCC + Temporary Cart Hold** | 用 version 控制库存更新；加入购物车后用 TTL 临时 hold，降低 checkout 阶段竞争 | I would use OCC for inventory updates and temporary TTL-based cart holds during checkout. |
+| **Yelp / Review System** | 同一个 business 的 `avg_rating` / `review_count` | 多个 review 同时更新 aggregate，可能互相覆盖 | **Optimistic Concurrency Control** | 使用 dedicated `version`；只有 version 仍等于读取时的值才更新，否则 retry | I would use a version column when updating aggregate ratings so concurrent reviews don't overwrite each other's updates. |
 
-短期 hold。
 
-可用：
-
-```text
-TTL cache
-or
-status + expiration timestamp
-```
-
----
-
-## Flash Sale
-
-常见组合：
-
-```text
-inventory update → OCC
-cart hold → TTL distributed reservation
-```
-
----
-
-## Yelp / Review
-
-多个用户同时提交 review：
-
-```text
-restaurant avg_rating
-review_count
-```
-
-可以使用：
-
-```text
-version column + OCC
-```
-
-防止并发覆盖。
-
----
 
 # 27. 不要过度设计
 
