@@ -56,6 +56,9 @@ Bob   update: 0 -> -1
 
 这就是 **Race Condition**。
 
+<img width="682" height="177" alt="image" src="https://github.com/user-attachments/assets/5310c53c-f081-430a-8d1b-73b129b13517" />
+
+
 ### 根因
 
 `read -> modify -> write` 不是一个原子操作（atomic operation）。
@@ -360,6 +363,9 @@ Write
 思想：
 
 > **先锁住，再做决定。**
+
+<img width="726" height="252" alt="image" src="https://github.com/user-attachments/assets/a37697ac-5acd-428d-85c7-9062ac9d431d" />
+
 
 例如：
 
@@ -682,6 +688,8 @@ version 42 -> 43 -> 44
 这个问题叫：
 
 > **Write Skew**
+
+<img width="721" height="275" alt="image" src="https://github.com/user-attachments/assets/98ebcd6c-1a53-4fd0-a3cd-dda7d84e1849" />
 
 ---
 
