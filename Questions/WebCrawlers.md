@@ -1,0 +1,885 @@
+# Web Crawler System Design --- Senior SDE Interview Notes
+
+## 1. Problem & Requirements
+
+设计一个大规模 Web Crawler：从一组 **seed URLs**
+出发，自动抓取网页、提取文本，并继续发现新的 URL。这里假设文本用于后续
+LLM training；模型训练、图片/视频、JavaScript 动态页面和 authentication
+不在核心范围内。
+
+**Functional requirements** 1. 从 seed URLs 开始 crawl。 2.
+提取每个网页的 text data 并保存。
+
+**Non-functional requirements** - **Fault tolerance**：worker 失败不能丢
+progress。 - **Politeness**：遵守 `robots.txt`，不能压垮目标网站。 -
+**Efficiency**：假设 5 天内完成。 - **Scalability**：假设约 10B pages。
+
+规模假设：
+
+``` text
+10B pages
+Average transfer size ≈ 2 MB/page
+Deadline = 5 days
+```
+
+面试时 BOE calculation 不必一开始就做；当 throughput/scaling decision
+真正需要数字时再估算。
+
+------------------------------------------------------------------------
+
+## 2. Basic Data Flow
+
+``` text
+Seed URLs
+   ↓
+URL Frontier
+   ↓
+DNS Resolution
+   ↓
+Fetch HTML
+   ↓
+Extract Text
+   ↓
+Store Text
+   ↓
+Extract Linked URLs
+   ↓
+Dedup + Put Back into Frontier
+   ↓
+Repeat
+```
+
+这道题本质上不是 CRUD system，而是一个 **large-scale asynchronous
+data-processing pipeline**。
+
+------------------------------------------------------------------------
+
+## 3. Initial High-Level Design
+
+``` text
+                 ┌────────────────┐
+Seed URLs ──────>│ Frontier Queue │
+                 └───────┬────────┘
+                         ↓
+                 ┌────────────────┐
+                 │    Crawler     │
+                 │ DNS + Fetch    │
+                 │ Parse + Links  │
+                 └──────┬────┬────┘
+                        │    │
+                        ↓    └────→ New URLs → Frontier
+                  Blob Storage
+                   Text Data
+```
+
+核心组件：
+
+  Component            Responsibility
+  -------------------- --------------------------------------------
+  **Frontier Queue**   保存 waiting-to-be-crawled URLs
+  **Crawler**          DNS resolve、fetch HTML、extract text/URLs
+  **DNS**              domain → IP
+  **Blob Storage**     大规模、低成本、durable 地保存 HTML/text
+
+初始方案能工作，但 Crawler 承担太多职责；接下来根据 NFR 逐步改进。
+
+------------------------------------------------------------------------
+
+# 4. Fault Tolerance → Multi-Stage Pipeline
+
+Crawler 同时做 DNS、fetch、parse、store、extract
+links。任何一步失败都可能影响整个 URL processing。尤其 **fetch external
+website** 最容易失败：server down、timeout、slow response、large page
+等。
+
+因此把系统拆成 stages：
+
+``` text
+Frontier Queue
+      ↓
+ URL Fetcher
+      ↓
+Store Raw HTML in S3
+      ↓
+ Parsing Queue
+      ↓
+Parsing Worker
+      ↓
+Extract Text + URLs
+   ↓             ↓
+Text Storage    Frontier
+```
+
+### 为什么 Pipeline 很重要？
+
+1.  **Failure isolation**：Fetch failed 只 retry Fetch；Parse failed 只
+    retry Parse。
+2.  **Independent scaling**：Fetcher backlog 就扩 Fetcher；Parsing Queue
+    堆积就扩 Parser。
+3.  **Reprocessing**：raw HTML 已保存，如果 ML team 修改 text extraction
+    logic，可以重新 parse，而不必重新 crawl Internet。
+
+> **Data-processing system → first think about pipelining.**
+
+------------------------------------------------------------------------
+
+# 5. Metadata DB + Blob Storage
+
+增加 Metadata DB，例如：
+
+``` text
+URL
+--------------------------------
+id
+url
+htmlS3Link
+textS3Link
+lastCrawlTime
+status
+hash
+depth
+```
+
+Domain metadata：
+
+``` text
+Domain
+--------------------------------
+domain
+robots
+lastCrawlTime
+```
+
+可以使用 DynamoDB；PostgreSQL/MySQL 也可以。
+
+### 为什么 HTML 不放 Queue？
+
+错误：
+
+``` text
+Queue Message = URL + 2MB HTML
+```
+
+Queue 不适合 large payloads。
+
+正确：
+
+``` text
+Large HTML → Blob Storage
+Small URL ID / reference → Queue
+```
+
+记忆：
+
+> **Queue carries references; Blob Storage carries large payloads.**
+
+------------------------------------------------------------------------
+
+# 6. Retry, Visibility Timeout & DLQ
+
+最差的 retry：
+
+``` text
+failure → in-memory sleep → retry
+```
+
+worker 一挂，timer 就丢了，而且几秒后网站也未必恢复。
+
+需要：
+
+``` text
+Durable Retry
++
+Exponential Backoff
++
+DLQ
+```
+
+本设计选择 **SQS**。SQS 的关键机制：
+
+-   Visibility Timeout
+-   `ChangeMessageVisibility`
+-   `ApproximateReceiveCount`
+-   Dead-Letter Queue
+
+### Worker Crash
+
+``` text
+Crawler receives message
+        ↓
+Message becomes invisible
+        ↓
+Crawler crashes before delete
+        ↓
+Visibility Timeout expires
+        ↓
+Message becomes visible again
+        ↓
+Another worker retries
+```
+
+成功 fetch 并保存 HTML 后才 delete/ack message，因此 crawler crash
+不会让 URL 永久丢失。
+
+### Exponential Backoff
+
+``` text
+Retry 1 → short delay
+Retry 2 → longer delay
+Retry 3 → even longer
+...
+```
+
+可以根据 receive count 计算下一次 visibility timeout。
+
+### DLQ
+
+不能无限 retry：
+
+``` text
+Failure
+  ↓
+Backoff + Retry
+  ↓
+Max retries reached
+  ↓
+DLQ
+```
+
+例如连续失败 5 次后，把 URL 当作 offline / poison work。
+
+------------------------------------------------------------------------
+
+# 7. Kafka vs SQS
+
+**Kafka**：message 保留在 log；consumer 成功处理后 commit offset。worker
+crash 后，未 commit 的 work 可重新处理。
+
+**SQS**：message 在显式 delete 前一直存在；worker crash 后 visibility
+timeout 到期，message 自动重新出现。
+
+本题偏向 SQS，因为 visibility timeout、retry/backoff primitives、DLQ 和
+managed scaling 更直接。
+
+> 技术选型没有唯一正确答案；面试重点是解释 trade-off。
+
+------------------------------------------------------------------------
+
+# 8. Politeness & robots.txt
+
+Crawler 必须尊重目标网站资源。
+
+``` text
+Politeness
+=
+robots.txt
++
+crawl delay
++
+per-domain rate limiting
+```
+
+示例：
+
+``` text
+User-agent: *
+Disallow: /private/
+Crawl-delay: 10
+```
+
+抓取前检查 domain 的 robots rules：
+
+``` text
+Allowed?
+ ├─ No  → ACK + Skip
+ └─ Yes → Check Crawl Delay
+```
+
+`Crawl-delay` 并不是官方 Robots Exclusion Protocol
+标准的一部分，但本题把尊重它作为 polite crawling policy。
+
+------------------------------------------------------------------------
+
+# 9. Crawl Delay + Multiple Crawlers
+
+如果 domain 最近刚被访问：
+
+``` text
+lastCrawlTime + crawlDelay > now
+```
+
+不要让 worker 原地 `sleep()`，而应该：
+
+``` text
+ChangeMessageVisibility
+→ defer message
+→ worker handles another URL
+```
+
+但多个 crawler 可能同时读取 stale `lastCrawlTime`：
+
+``` text
+Crawler A ─┐
+           ├→ same domain
+Crawler B ─┘
+```
+
+两者都认为自己可以 crawl。
+
+可以使用 per-domain atomic lock，例如：
+
+``` text
+Redis SET NX + TTL
+```
+
+TTL 对应 crawl delay。拿不到 lock 的 crawler 延迟该 SQS message。
+
+------------------------------------------------------------------------
+
+# 10. Per-Domain Rate Limiting + Jitter
+
+假设：
+
+``` text
+1 request / second / domain
+```
+
+多个 crawler 必须共享 global per-domain state，可用 centralized Redis
+rate limiter，例如 sliding window。
+
+注意这并不意味着整个 crawler 只有 1 request/sec。系统可以同时访问
+millions of different domains：
+
+``` text
+domain A → 1 req/sec
+domain B → 1 req/sec
+domain C → 1 req/sec
+...
+Aggregate → thousands req/sec
+```
+
+### Jitter
+
+如果大量 workers 都在同一个时刻 retry：
+
+``` text
+wait 1 second
+→ everybody wakes up together
+→ thundering herd
+```
+
+加入随机 delay：
+
+``` text
+Exponential Backoff + Jitter
+```
+
+可以避免 synchronized retries。
+
+------------------------------------------------------------------------
+
+# 11. Scaling to 10B Pages in 5 Days
+
+Crawler 是 **I/O intensive** workload，主要瓶颈包括：
+
+``` text
+Network bandwidth
+DNS
+Remote server latency
+Rate limiting
+Politeness
+Retries
+```
+
+假设一台 network-optimized machine：
+
+``` text
+200 Gbps
+```
+
+页面平均：
+
+``` text
+2 MB/page
+```
+
+理论上：
+
+``` text
+200 Gbps / 8 / 2 MB
+≈ 12,500 pages/sec
+```
+
+考虑实际 server latency、DNS、rate limiting 等，只假设 30% utilization：
+
+``` text
+≈ 3,750 pages/sec/machine
+```
+
+单机抓 10B pages：
+
+``` text
+10B / 3,750
+≈ 30.9 days
+```
+
+8 台：
+
+``` text
+30.9 / 8
+≈ 3.9 days
+```
+
+满足 5-day requirement。
+
+真实 production capacity 应通过 load testing 和 metrics
+决定；面试估算重点是展示 reasoning，而不是数字绝对准确。
+
+------------------------------------------------------------------------
+
+# 12. Parsing Worker Autoscaling
+
+Parser：
+
+``` text
+Download HTML from S3
+→ Extract Text + URLs
+→ Store Text
+```
+
+可以根据：
+
+``` text
+Parsing Queue Depth
+```
+
+动态 autoscale。
+
+``` text
+Queue grows
+   ↓
+Add Workers
+
+Queue shrinks
+   ↓
+Remove Workers
+```
+
+可使用 Lambda、ECS/Fargate 等 compute。
+
+> **Queue depth is a natural autoscaling signal for asynchronous
+> workers.**
+
+------------------------------------------------------------------------
+
+# 13. DNS --- Hidden Bottleneck
+
+普通 application 中 DNS 很容易被忽略，但 crawler 每秒访问大量不同
+domains：
+
+``` text
+Thousands of requests/sec
++
+Millions of domains
+```
+
+DNS lookup 可能需要多次 network round trips，因此可能成为 bottleneck。
+
+优化：
+
+### DNS Cache
+
+``` text
+example.com → resolve once → cache IP → reuse
+```
+
+### Multiple DNS Providers
+
+``` text
+Crawler
+   ↓
+Round Robin
+ ↓   ↓   ↓
+DNS1 DNS2 DNS3
+```
+
+减少单 provider 的 rate-limit pressure。
+
+Senior 面试里主动指出 DNS bottleneck 是很好的 practical insight。
+
+------------------------------------------------------------------------
+
+# 14. URL-Level Deduplication
+
+多个网页可能发现同一个 URL：
+
+``` text
+Page A ─┐
+Page B ─┼→ Page X
+Page C ─┘
+```
+
+在 enqueue 前检查 Metadata DB：
+
+``` text
+URL already exists?
+ ├─ Yes → Skip
+ └─ No  → Enqueue
+```
+
+这叫：
+
+> **URL-Level Deduplication**
+
+它避免重复 fetch 已知 URL。
+
+------------------------------------------------------------------------
+
+# 15. Content-Level Deduplication
+
+URL dedup 仍不够，因为：
+
+``` text
+example.com
+www.example.com
+```
+
+甚至不同 domains 都可能返回完全相同的 content。
+
+因此 fetch HTML 后：
+
+``` text
+HTML
+ ↓
+Hash(content)
+ ↓
+Have we seen this hash?
+ ├─ Yes → Skip expensive parsing
+ └─ No  → Continue
+```
+
+可以把 `hash` 存 Metadata DB，并建立 index / GSI。
+
+原设计认为 Bloom Filter 虽然可以讨论，但这里 database index 往往更简单
+practical。
+
+区别：
+
+  Dedup               Timing         Saves
+  ------------------- -------------- --------------------------------
+  **URL Dedup**       Before fetch   network fetch
+  **Content Dedup**   After fetch    duplicate parsing/storage work
+
+------------------------------------------------------------------------
+
+# 16. Crawler Traps
+
+某些 link structures 会让 crawler 无限深入或循环：
+
+``` text
+A → B → C → D → ...
+```
+
+或者页面不断生成新 links。
+
+解决：
+
+``` text
+Maximum Crawl Depth
+```
+
+其中 depth 是从 seed 开始的 **link hops**：
+
+``` text
+Seed   depth 0
+ ↓
+A      depth 1
+ ↓
+B      depth 2
+```
+
+Metadata DB 保存 `depth`。超过阈值（例如 15--20）就停止该 branch。
+
+注意：
+
+> **Depth = link hops, not URL path segments.**
+
+------------------------------------------------------------------------
+
+# 17. Final Architecture
+
+``` text
+                           ┌──────────────────┐
+Seed / New URLs ─────────> │ Frontier SQS     │
+                           └────────┬─────────┘
+                                    ↓
+                           ┌──────────────────┐
+                           │ Crawlers         │
+                           │ robots check     │
+                           │ rate limit       │
+                           │ DNS cache/lookup │
+                           │ fetch HTML       │
+                           └───────┬──────────┘
+                                   ↓
+              ┌────────────────────┴─────────────────┐
+              ↓                                      ↓
+       ┌──────────────┐                       ┌─────────────┐
+       │ S3 Raw HTML  │                       │ Metadata DB │
+       └──────┬───────┘                       │ URL/Domain  │
+              │                               └─────────────┘
+              ↓
+       ┌──────────────┐
+       │ Parsing SQS  │
+       └──────┬───────┘
+              ↓
+       ┌────────────────┐
+       │ Parsing Worker │
+       │ content hash   │
+       │ extract text   │
+       │ extract URLs   │
+       └─────┬─────┬────┘
+             │     │
+             ↓     └────→ URL Dedup → Frontier
+       ┌───────────┐
+       │ S3 Text   │
+       └───────────┘
+```
+
+Supporting state:
+
+``` text
+Redis
+├── per-domain locks
+├── rate limiting
+└── DNS cache
+
+SQS
+├── visibility timeout
+├── retry/backoff
+└── DLQ
+
+Metadata DB
+├── URL status
+├── Domain/robots state
+├── S3 references
+├── content hash
+└── crawl depth
+```
+
+------------------------------------------------------------------------
+
+# 18. End-to-End Flow
+
+``` text
+URL discovered
+    ↓
+URL-level dedup
+    ↓
+Frontier SQS
+    ↓
+Crawler
+    ↓
+Check robots.txt
+    ↓
+Check crawl delay / per-domain rate limit
+    ↓
+DNS cache / resolution
+    ↓
+Fetch HTML
+    ↓
+Store Raw HTML in S3
+    ↓
+Update Metadata
+    ↓
+ACK Frontier message
+    ↓
+Parsing SQS
+    ↓
+Parser downloads HTML
+    ↓
+Content hash dedup
+    ↓
+Extract Text + URLs
+   ↓              ↓
+S3 Text        URL Dedup
+                  ↓
+              Frontier
+```
+
+------------------------------------------------------------------------
+
+# 19. Failure Cheat Sheet
+
+  Failure / Problem                  Solution
+  ---------------------------------- --------------------------------------------
+  Crawler crashes                    SQS visibility timeout → message reappears
+  Temporary fetch failure            Exponential backoff
+  Permanent repeated failure         DLQ
+  Parser crashes                     Durable Parsing Queue
+  Same URL discovered repeatedly     URL-level dedup
+  Different URLs have same content   Content hash dedup
+  Too many requests to one domain    Per-domain rate limiter / lock
+  Workers retry simultaneously       Jitter
+  DNS bottleneck                     DNS cache + multiple providers
+  Infinite link graph                Maximum crawl depth
+
+------------------------------------------------------------------------
+
+# 20. Additional Deep Dives
+
+### Dynamic Content
+
+JavaScript-rendered content can require a headless browser such as
+Puppeteer.
+
+### Large Files
+
+可以先发 HTTP `HEAD`，查看 `Content-Length`，超过阈值（例如 10MB）就
+skip。
+
+### Continuous Crawling
+
+如果从 one-time crawl 变成持续更新，可以增加：
+
+``` text
+Metadata DB
+    ↓
+URL Scheduler
+    ↓
+Frontier
+```
+
+Scheduler 根据 `lastCrawlTime`、popularity 等决定 recrawl time。
+
+### Priority Crawling
+
+可以使用 multiple SQS queues：
+
+``` text
+High Priority
+Medium Priority
+Low Priority
+```
+
+Crawler 优先消费 high-priority queue。
+
+------------------------------------------------------------------------
+
+# 21. Senior SDE Interview Strategy
+
+Senior candidate 不应该只停在：
+
+``` text
+Queue → Crawler → S3
+```
+
+推荐主动推进：
+
+``` text
+Requirements
+   ↓
+Simple Data Flow
+   ↓
+High-Level Design
+   ↓
+Fault Tolerance
+→ Pipeline + SQS + Retry + DLQ
+   ↓
+Politeness
+→ robots.txt + per-domain coordination
+   ↓
+Scaling
+→ I/O throughput + horizontal scaling
+   ↓
+Hidden Bottleneck
+→ DNS
+   ↓
+Efficiency
+→ URL + Content Dedup
+   ↓
+Crawler Traps
+→ Max Depth
+```
+
+Senior 的关键不是背具体 AWS API，而是：
+
+> **用 requirements 驱动 architecture，并主动发现
+> reliability、scalability 和 performance bottlenecks。**
+
+------------------------------------------------------------------------
+
+# 22. Interview Answer Template
+
+> I'll start with a URL frontier. Crawler workers will resolve DNS and
+> fetch pages, store raw HTML in blob storage, and send references to a
+> separate parsing stage that extracts text and discovers new URLs.
+
+> Fetching external websites is failure-prone, so I'll decouple fetching
+> and parsing with durable queues. This lets each stage retry and scale
+> independently.
+
+> SQS is a reasonable choice because visibility timeout allows
+> unfinished work to become available again after worker failures, while
+> repeated failures can be moved to a DLQ.
+
+> Since crawlers run concurrently, I'll also enforce robots.txt rules
+> and global per-domain rate limits, using shared state such as Redis
+> for per-domain coordination.
+
+> Finally, I'll horizontally scale the I/O-bound fetchers across many
+> domains, cache DNS, deduplicate URLs before fetching, deduplicate
+> content by hash after fetching, and autoscale parsers based on queue
+> depth.
+
+------------------------------------------------------------------------
+
+# 23. Final Interview Cheat Sheet
+
+  Interviewer asks...                  Think...
+  ------------------------------------ -----------------------------------------
+  Basic crawl flow?                    Frontier → Fetch → Parse → Discover
+  Why pipeline?                        Failure isolation + independent scaling
+  Worker crashes?                      Durable Queue + Visibility Timeout
+  Website temporarily fails?           Exponential Backoff
+  Keeps failing?                       DLQ
+  Where store HTML?                    Blob Storage, not Queue
+  Respect website?                     robots.txt + crawl delay
+  Multiple crawlers hit same domain?   Per-domain coordination
+  Retry storm?                         Jitter
+  Scale to 10B?                        I/O horizontal scaling + BOE
+  Parser scaling?                      Queue-depth autoscaling
+  Hidden bottleneck?                   DNS
+  Same URL?                            URL-level dedup
+  Same content, different URLs?        Content hash
+  Infinite crawl?                      Maximum depth
+  Continuous updates?                  URL Scheduler
+
+------------------------------------------------------------------------
+
+# 24. One-Line Mental Model
+
+``` text
+Seed URLs
+   ↓
+Dedup
+   ↓
+Frontier Queue
+   ↓
+Polite + Rate-Limited Fetchers
+   ↓
+Raw HTML Blob Storage
+   ↓
+Parsing Queue
+   ↓
+Parsing Workers
+   ↓
+Text Storage + Newly Discovered URLs
+   ↓
+Repeat
+```
+
+> **Web Crawler 的核心不是"不断发 HTTP requests"，而是一个
+> fault-tolerant、polite、horizontally scalable asynchronous
+> pipeline：durable queues 管 progress/retry，blob storage
+> 存大对象，metadata 管状态，per-domain coordination 保证
+> politeness，dedup、DNS cache 和 autoscaling 提高效率。**
