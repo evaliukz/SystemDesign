@@ -62,7 +62,7 @@ Seed URLs ──────>│ Frontier Queue │
 ```
 <img width="1100" height="592" alt="image" src="https://github.com/user-attachments/assets/f849d00d-c232-4cb6-96e8-20967f85b9c2" />
 
-、、、
+```
 什么叫做Frontier？
 已经知道的世界          未知的世界
 ───────────────┬────────────────
@@ -80,7 +80,7 @@ Frontier
 
 Queue
 = 我们管理这些 frontier items 的一种实现方式
-、、、
+```
 
 
 核心组件：
