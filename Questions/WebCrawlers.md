@@ -85,11 +85,12 @@ Queue
 
 核心组件：
 
-  Component            Responsibility
-  -------------------- --------------------------------------------
   **Frontier Queue**   保存 waiting-to-be-crawled URLs
+  
   **Crawler**          DNS resolve、fetch HTML、extract text/URLs
+  
   **DNS**              domain → IP
+  
   **Blob Storage**     大规模、低成本、durable 地保存 HTML/text
 
 初始方案能工作，但 Crawler 承担太多职责；接下来根据 NFR 逐步改进。
@@ -98,10 +99,8 @@ Queue
 
 # 4. Fault Tolerance → Multi-Stage Pipeline
 
-Crawler 同时做 DNS、fetch、parse、store、extract
-links。任何一步失败都可能影响整个 URL processing。尤其 **fetch external
-website** 最容易失败：server down、timeout、slow response、large page
-等。
+Crawler 同时做 DNS、fetch、parse、store、extract links。任何一步失败都可能影响整个 URL processing。
+尤其 **fetch external website** 最容易失败：server down、timeout、slow response、large page等。
 
 因此把系统拆成 stages：
 
