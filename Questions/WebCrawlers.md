@@ -97,43 +97,20 @@ Queue
 
 ------------------------------------------------------------------------
 
-# 4. Fault Tolerance → Multi-Stage Pipeline
+# Possible Deep Dive
+
+## Deep Dive 1:  How can we ensure we are fault tolerant and don't lose progress? → Multi-Stage Pipeline
 
 Crawler 同时做 DNS、fetch、parse、store、extract links。任何一步失败都可能影响整个 URL processing。
 尤其 **fetch external website** 最容易失败：server down、timeout、slow response、large page等。
 
 因此把系统拆成 stages：
 
-``` text
-Frontier Queue
-      ↓
- URL Fetcher
-      ↓
-Store Raw HTML in S3
-      ↓
- Parsing Queue
-      ↓
-Parsing Worker
-      ↓
-Extract Text + URLs
-   ↓             ↓
-Text Storage    Frontier
-```
+<img width="1144" height="597" alt="image" src="https://github.com/user-attachments/assets/36d8c656-d29b-4882-b4e4-57be55eb10a1" />
 
-### 为什么 Pipeline 很重要？
+In order to make this work, we need to add some additional state. We'll add a Metadata DB (DynamoDB is fine here. PostgreSQL/MySQL could also work) with a table for URLs that have been fetched and processed. As a starting point, this will store the link to the blob storage where the HTML is stored and the link to the blob storage where the text data is stored. This is important because it is an anti-pattern to store the raw HTML in the queue itself. Queues are not optimized for large payloads and it would be expensive to store the HTML in the queue. Instead, the queue message will just be the id of the URL in the Metadata DB.
 
-1.  **Failure isolation**：Fetch failed 只 retry Fetch；Parse failed 只
-    retry Parse。
-2.  **Independent scaling**：Fetcher backlog 就扩 Fetcher；Parsing Queue
-    堆积就扩 Parser。
-3.  **Reprocessing**：raw HTML 已保存，如果 ML team 修改 text extraction
-    logic，可以重新 parse，而不必重新 crawl Internet。
-
-> **Data-processing system → first think about pipelining.**
-
-------------------------------------------------------------------------
-
-# 5. Metadata DB + Blob Storage
+Importantly, this not only helps with fault tolerance but also allows us to be robust to changing requirements. You can imagine that the ML team consuming this data wants to change the text extraction process. A simple example could be including image alt text in the extracted text. If we have a separate stage for text extraction, we can easily swap out the text extraction function without needing to redo the expensive part of fetching the web pages.
 
 增加 Metadata DB，例如：
 
@@ -160,17 +137,21 @@ robots
 lastCrawlTime
 ```
 
-可以使用 DynamoDB；PostgreSQL/MySQL 也可以。
+### 为什么 Pipeline 很重要？
+
+If you get a data processing question like this, your first thought should be to break the system down into smaller, pipelined stages. Pipelining allows you to isolate failures to a single stage and retry that stage without losing progress on the rest of the data. It also allows us to scale each stage independently and optimize each stage for its specific task.
+
+**Failure isolation**：Fetch failed 只 retry Fetch；Parse failed 只retry Parse。
+    
+**Independent scaling**：Fetcher backlog 就扩 Fetcher；Parsing Queue堆积就扩 Parser。
+    
+**Reprocessing**：raw HTML 已保存，如果 ML team 修改 text extraction logic，可以重新 parse，而不必重新 crawl Internet。
+
+> **Data-processing system → first think about pipelining.**
 
 ### 为什么 HTML 不放 Queue？
 
-错误：
-
-``` text
-Queue Message = URL + 2MB HTML
-```
-
-Queue 不适合 large payloads。
+错误：Queue Message = URL + 2MB HTML -> Queue 不适合 large payloads。
 
 正确：
 
@@ -179,13 +160,11 @@ Large HTML → Blob Storage
 Small URL ID / reference → Queue
 ```
 
-记忆：
-
-> **Queue carries references; Blob Storage carries large payloads.**
+记忆： **Queue carries references; Blob Storage carries large payloads.**
 
 ------------------------------------------------------------------------
 
-# 6. Retry, Visibility Timeout & DLQ
+# Deep Dive 2: Retry, Visibility Timeout & DLQ
 
 最差的 retry：
 
