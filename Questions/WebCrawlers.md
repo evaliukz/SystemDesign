@@ -31,27 +31,15 @@ Deadline = 5 days
 ## 2. Basic Data Flow
 
 ``` text
-Seed URLs
-   ↓
-URL Frontier
-   ↓
-DNS Resolution
-   ↓
-Fetch HTML
-   ↓
-Extract Text
-   ↓
-Store Text
-   ↓
-Extract Linked URLs
-   ↓
-Dedup + Put Back into Frontier
-   ↓
-Repeat
+1. Take seed URL from frontier and request IP from DNS
+2. Fetch HTML from external server using IP
+3. Extract text data from the HTML.
+4. Store the text data in a database.
+5. Extract any linked URLs from the web pages and add them to the list of URLs to crawl.
+6. Repeat steps 1-5 until all URLs have been crawled.
 ```
 
-这道题本质上不是 CRUD system，而是一个 **large-scale asynchronous
-data-processing pipeline**。
+这道题本质上不是 CRUD system，而是一个 **large-scale asynchronous data-processing pipeline**。
 
 ------------------------------------------------------------------------
 
@@ -72,6 +60,28 @@ Seed URLs ──────>│ Frontier Queue │
                   Blob Storage
                    Text Data
 ```
+<img width="1100" height="592" alt="image" src="https://github.com/user-attachments/assets/f849d00d-c232-4cb6-96e8-20967f85b9c2" />
+
+、、、
+什么叫做Frontier？
+已经知道的世界          未知的世界
+───────────────┬────────────────
+ Crawled       │ Not discovered
+               │
+        ↑ Frontier ↑
+   已发现但尚未处理
+
+为什么不直接叫 Queue？
+
+这个区别很重要。Frontier 是逻辑概念，Queue 是实现它的数据结构 / infrastructure。
+
+Frontier
+= 当前所有“已经发现、等待进一步探索”的对象
+
+Queue
+= 我们管理这些 frontier items 的一种实现方式
+、、、
+
 
 核心组件：
 
