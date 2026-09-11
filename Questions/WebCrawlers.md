@@ -7,12 +7,14 @@
 LLM training；模型训练、图片/视频、JavaScript 动态页面和 authentication
 不在核心范围内。
 
-**Functional requirements** 1. 从 seed URLs 开始 crawl。 2.
-提取每个网页的 text data 并保存。
+**Functional requirements** 
+1. 从 seed URLs 开始 crawl。
+2. 提取每个网页的 text data 并保存。
 
-**Non-functional requirements** - **Fault tolerance**：worker 失败不能丢
-progress。 - **Politeness**：遵守 `robots.txt`，不能压垮目标网站。 -
-**Efficiency**：假设 5 天内完成。 - **Scalability**：假设约 10B pages。
+**Non-functional requirements** 
+- **Fault tolerance**：worker 失败不能丢progress。
+- **Politeness**：遵守 `robots.txt`，不能压垮目标网站。
+- **Efficiency**：假设 5 天内完成。 - **Scalability**：假设约 10B pages。
 
 规模假设：
 
@@ -22,8 +24,7 @@ Average transfer size ≈ 2 MB/page
 Deadline = 5 days
 ```
 
-面试时 BOE calculation 不必一开始就做；当 throughput/scaling decision
-真正需要数字时再估算。
+面试时 BOE calculation 不必一开始就做；当 throughput/scaling decision真正需要数字时再估算。
 
 ------------------------------------------------------------------------
 
