@@ -179,7 +179,7 @@ worker 一挂，timer 就丢了，而且几秒后网站也未必恢复。
 Kafka does not support retries out of the box, but we could implement them ourselves. We could have a separate topic for failed URLs and a separate service that reads from this topic and retries the fetch with exponential backoff. In order to know how much to backoff, we could store the time that the next fetch should occur in the message itself. When a consumer reads a message, it will check the time and if it is in the future, it will wait until that time to retry the fetch.
 This can work, it's just complex to implement and maintain.
 
-### Solution 3: 最好的 SQS + Exponential Backoff （这道题需要Durable Retry  +  Exponential Backoff  +  DLQ）
+### Solution 3: 最好的 SQS + Exponential Backoff 
 
 本设计选择 **SQS**。SQS 的关键机制：
 
@@ -190,9 +190,19 @@ Challenges： We don't want to retry indefinitely. After a certain number of fai
 
 <img width="1132" height="596" alt="image" src="https://github.com/user-attachments/assets/e24d3b86-1fbe-4ac0-8fb1-009d0dcd0db5" />
 
-------------------------------------------------------------------------
+### Kafka vs SQS
 
-### Worker Crash
+**Kafka**：message 保留在 log；consumer 成功处理后 commit offset。worker crash 后，未 commit 的 work 可重新处理。
+
+**SQS**：message 在显式 delete 前一直存在；worker crash 后 visibility timeout 到期，message 自动重新出现。
+
+本题偏向 SQS，因为 visibility timeout、retry/backoff primitives、DLQ 和managed scaling 更直接。
+
+> 技术选型没有唯一正确答案；面试重点是解释 trade-off。
+
+### 这道题需要Durable Retry  +  Exponential Backoff  +  DLQ， 每个都是什么意思？
+
+#### Worker Crash
 
 ``` text
 Crawler receives message
@@ -208,10 +218,9 @@ Message becomes visible again
 Another worker retries
 ```
 
-成功 fetch 并保存 HTML 后才 delete/ack message，因此 crawler crash
-不会让 URL 永久丢失。
+成功 fetch 并保存 HTML 后才 delete/ack message，因此 crawler crash 不会让 URL 永久丢失。
 
-### Exponential Backoff
+#### Exponential Backoff
 
 ``` text
 Retry 1 → short delay
@@ -219,10 +228,9 @@ Retry 2 → longer delay
 Retry 3 → even longer
 ...
 ```
-
 可以根据 receive count 计算下一次 visibility timeout。
 
-### DLQ
+#### DLQ
 
 不能无限 retry：
 
@@ -240,33 +248,12 @@ DLQ
 
 ------------------------------------------------------------------------
 
-# Kafka vs SQS
-
-**Kafka**：message 保留在 log；consumer 成功处理后 commit offset。worker
-crash 后，未 commit 的 work 可重新处理。
-
-**SQS**：message 在显式 delete 前一直存在；worker crash 后 visibility
-timeout 到期，message 自动重新出现。
-
-本题偏向 SQS，因为 visibility timeout、retry/backoff primitives、DLQ 和
-managed scaling 更直接。
-
-> 技术选型没有唯一正确答案；面试重点是解释 trade-off。
-
-------------------------------------------------------------------------
-
 # Deep Dive 3:  Politeness & robots.txt
 
 Crawler 必须尊重目标网站资源。
 
 ``` text
-Politeness
-=
-robots.txt
-+
-crawl delay
-+
-per-domain rate limiting
+Politeness = robots.txt + crawl delay + per-domain rate limiting
 ```
 
 示例：
@@ -285,18 +272,11 @@ Allowed?
  └─ Yes → Check Crawl Delay
 ```
 
-`Crawl-delay` 并不是官方 Robots Exclusion Protocol
-标准的一部分，但本题把尊重它作为 polite crawling policy。
+`Crawl-delay` 并不是官方 Robots Exclusion Protocol标准的一部分，但本题把尊重它作为 polite crawling policy。
 
-------------------------------------------------------------------------
+## Crawl Delay + Multiple Crawlers
 
-# 9. Crawl Delay + Multiple Crawlers
-
-如果 domain 最近刚被访问：
-
-``` text
-lastCrawlTime + crawlDelay > now
-```
+如果 domain 最近刚被访问：lastCrawlTime + crawlDelay > now
 
 不要让 worker 原地 `sleep()`，而应该：
 
@@ -316,29 +296,17 @@ Crawler B ─┘
 
 两者都认为自己可以 crawl。
 
-可以使用 per-domain atomic lock，例如：
-
-``` text
-Redis SET NX + TTL
-```
+可以使用 per-domain atomic lock，例如：Redis SET NX + TTL
 
 TTL 对应 crawl delay。拿不到 lock 的 crawler 延迟该 SQS message。
 
-------------------------------------------------------------------------
+## Per-Domain Rate Limiting + Jitter
 
-# 10. Per-Domain Rate Limiting + Jitter
+假设：1 request / second / domain
 
-假设：
+多个 crawler 必须共享 global per-domain state，可用 centralized Redis rate limiter，例如 sliding window。
 
-``` text
-1 request / second / domain
-```
-
-多个 crawler 必须共享 global per-domain state，可用 centralized Redis
-rate limiter，例如 sliding window。
-
-注意这并不意味着整个 crawler 只有 1 request/sec。系统可以同时访问
-millions of different domains：
+注意这并不意味着整个 crawler 只有 1 request/sec。系统可以同时访问millions of different domains：
 
 ``` text
 domain A → 1 req/sec
@@ -350,25 +318,57 @@ Aggregate → thousands req/sec
 
 ### Jitter
 
-如果大量 workers 都在同一个时刻 retry：
+Jitter = 大家别一起重试，给每个人的等待时间随机加一点点差异。
 
 ``` text
-wait 1 second
-→ everybody wakes up together
-→ thundering herd
+比如有 10,000 个 crawler 同时请求一个服务，服务挂了。大家都用了 retry：
+
+第一次失败
+   ↓
+所有人 wait 1 second
+   ↓
+1 秒后
+   ↓
+10,000 个 worker 同时醒来
+   ↓
+💥 又同时打服务器
+
+这就是 Thundering Herd（惊群效应）——像一大群牛同时冲过来。
+
+即使服务器刚恢复，也可能瞬间又被打挂：
+
+Server 恢复
+   ↓
+😌
+   ↓
+10,000 workers 同时 retry
+   ↓
+💥 Server 又挂了
+Jitter 怎么解决？
+
+不要让所有人都精确等 1 秒，而是随机抖一下等待时间：
+
+Worker A → wait 0.83 sec
+Worker B → wait 1.12 sec
+Worker C → wait 0.97 sec
+Worker D → wait 1.25 sec
+Worker E → wait 0.91 sec
+
+于是 retry 被摊开
 ```
 
-加入随机 delay：
+Exponential Backoff= 失败越多，等得越久
 
-``` text
-Exponential Backoff + Jitter
-```
+Jitter= 在等待时间里加入随机性
 
-可以避免 synchronized retries。
+加入随机 delay：Exponential Backoff + Jitter, 可以避免 synchronized retries。
+
+<img width="1163" height="603" alt="image" src="https://github.com/user-attachments/assets/62887532-faa4-4ac1-b79a-3433a059ce43" />
+
 
 ------------------------------------------------------------------------
 
-# 11. Scaling to 10B Pages in 5 Days
+# Deep Dive 4: Scaling to 10B Pages in 5 Days
 
 Crawler 是 **I/O intensive** workload，主要瓶颈包括：
 
@@ -381,17 +381,9 @@ Politeness
 Retries
 ```
 
-假设一台 network-optimized machine：
+假设一台 network-optimized machine：200 Gbps
 
-``` text
-200 Gbps
-```
-
-页面平均：
-
-``` text
-2 MB/page
-```
+页面平均：2 MB/page
 
 理论上：
 
@@ -425,9 +417,7 @@ Retries
 真实 production capacity 应通过 load testing 和 metrics
 决定；面试估算重点是展示 reasoning，而不是数字绝对准确。
 
-------------------------------------------------------------------------
-
-# 12. Parsing Worker Autoscaling
+### Parsing Worker Autoscaling
 
 Parser：
 
