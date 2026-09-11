@@ -1,4 +1,4 @@
-# Web Crawler System Design --- Senior SDE Interview Notes
+# Web Crawler System Design
 
 ## 1. Problem & Requirements
 
@@ -108,6 +108,10 @@ Crawler 同时做 DNS、fetch、parse、store、extract links。任何一步失�
 
 <img width="1144" height="597" alt="image" src="https://github.com/user-attachments/assets/36d8c656-d29b-4882-b4e4-57be55eb10a1" />
 
+URL Fetcher: This stage fetches the HTML of the web page from the external server. If there is a failure, we can retry the fetch without losing progress on the rest of the data. We will store the raw HTML in blob storage for later processing.
+
+Text & URL Extraction: This stage extracts the text data from the HTML and extracts any linked URLs to add to the frontier queue. There is an argument that text extraction and URL extraction should be separate stages, but these tasks are both simple and can be done in parallel without much overhead so I'd prefer to simplify the design and combine them into a single stage.
+
 In order to make this work, we need to add some additional state. We'll add a Metadata DB (DynamoDB is fine here. PostgreSQL/MySQL could also work) with a table for URLs that have been fetched and processed. As a starting point, this will store the link to the blob storage where the HTML is stored and the link to the blob storage where the text data is stored. This is important because it is an anti-pattern to store the raw HTML in the queue itself. Queues are not optimized for large payloads and it would be expensive to store the HTML in the queue. Instead, the queue message will just be the id of the URL in the Metadata DB.
 
 Importantly, this not only helps with fault tolerance but also allows us to be robust to changing requirements. You can imagine that the ML team consuming this data wants to change the text extraction process. A simple example could be including image alt text in the extracted text. If we have a separate stage for text extraction, we can easily swap out the text extraction function without needing to redo the expensive part of fetching the web pages.
@@ -116,7 +120,7 @@ Importantly, this not only helps with fault tolerance but also allows us to be r
 
 ``` text
 URL
---------------------------------
+-----
 id
 url
 htmlS3Link
@@ -131,7 +135,7 @@ Domain metadata：
 
 ``` text
 Domain
---------------------------------
+-------
 domain
 robots
 lastCrawlTime
@@ -164,32 +168,29 @@ Small URL ID / reference → Queue
 
 ------------------------------------------------------------------------
 
-# Deep Dive 2: Retry, Visibility Timeout & DLQ
+# Deep Dive 2: What about if we fail to fetch a URL? - Retry, Visibility Timeout & DLQ
 
-最差的 retry：
-
-``` text
-failure → in-memory sleep → retry
-```
+## Solution 1: 最差的retry就是failure → in-memory sleep → retry
 
 worker 一挂，timer 就丢了，而且几秒后网站也未必恢复。
 
-需要：
+### Solution 2: 可用的 Kafka + Manual Exponential Backoff
 
-``` text
-Durable Retry
-+
-Exponential Backoff
-+
-DLQ
-```
+Kafka does not support retries out of the box, but we could implement them ourselves. We could have a separate topic for failed URLs and a separate service that reads from this topic and retries the fetch with exponential backoff. In order to know how much to backoff, we could store the time that the next fetch should occur in the message itself. When a consumer reads a message, it will check the time and if it is in the future, it will wait until that time to retry the fetch.
+This can work, it's just complex to implement and maintain.
+
+### Solution 3: 最好的 SQS + Exponential Backoff （这道题需要Durable Retry  +  Exponential Backoff  +  DLQ）
 
 本设计选择 **SQS**。SQS 的关键机制：
 
--   Visibility Timeout
--   `ChangeMessageVisibility`
--   `ApproximateReceiveCount`
--   Dead-Letter Queue
+SQS doesn't have a built-in exponential backoff setting, but it provides the primitives to build one cleanly. The key mechanism is the visibility timeout: when a consumer receives a message but doesn't delete it, the message becomes visible again after the visibility timeout expires (default 30 seconds, configurable up to 12 hours).
+To implement exponential backoff, we use the ChangeMessageVisibility API to dynamically adjust the timeout based on the ApproximateReceiveCount attribute, which tracks how many times a message has been received. For example, after each failed fetch, we calculate the next visibility timeout as and call ChangeMessageVisibility to set it. This keeps the message hidden until we're ready to retry.
+
+Challenges： We don't want to retry indefinitely. After a certain number of failures (configured via the queue's redrive policy using maxReceiveCount), the message is automatically moved to a dead-letter queue (DLQ). For our purposes, we'll consider the site offline after 5 retries.
+
+<img width="1132" height="596" alt="image" src="https://github.com/user-attachments/assets/e24d3b86-1fbe-4ac0-8fb1-009d0dcd0db5" />
+
+------------------------------------------------------------------------
 
 ### Worker Crash
 
@@ -239,7 +240,7 @@ DLQ
 
 ------------------------------------------------------------------------
 
-# 7. Kafka vs SQS
+# Kafka vs SQS
 
 **Kafka**：message 保留在 log；consumer 成功处理后 commit offset。worker
 crash 后，未 commit 的 work 可重新处理。
@@ -254,7 +255,7 @@ managed scaling 更直接。
 
 ------------------------------------------------------------------------
 
-# 8. Politeness & robots.txt
+# Deep Dive 3:  Politeness & robots.txt
 
 Crawler 必须尊重目标网站资源。
 
