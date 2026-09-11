@@ -8,7 +8,7 @@ LLM training；模型训练、图片/视频、JavaScript 动态页面和 authent
 不在核心范围内。
 
 **Functional requirements** 
-1. 从 seed URLs 开始 crawl。
+1. 从 seed URLs 开始 crawl。It's wise to ask your interviewer about the seed URLs. Are they provided to you, or do you need to come up with them yourself? In almost all cases, the seed URLs will be provided to you. But this question shows that you are thinking holistically about the problem. If they're not, you can discuss a few strategies for coming up with them, like starting with the most popular search engines, news sites, social media platforms, and/or web directories.
 2. 提取每个网页的 text data 并保存。
 
 **Non-functional requirements** 
