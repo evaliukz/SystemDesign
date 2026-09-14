@@ -21,11 +21,14 @@
 -   The system should be scalable to support up to 10k jobs per second.
 -   The system should ensure at-least-once execution of jobs.
 
-`Task` 是可复用的工作定义，例如 `send_email`；`Job` 是带 schedule 和parameters 的具体任务实例。
-
 ------------------------------------------------------------------------
 
-## 2. 为什么 Job Definition 和 Execution Instance 要分开？
+## 2. 要和Interviewer讨论definition是什么？ 
+
+-   `Task` 是可复用的工作定义，例如 `send_email`
+-   `Job` 是带 schedule 和parameters 的具体任务实例
+
+为什么 Job Definition 和 Execution Instance 要分开？
 
 Recurring job 例如"每天 10 点发报告"只有一个 Job definition，但每天都有一个具体 Execution：
 
