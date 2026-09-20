@@ -1239,9 +1239,8 @@ A → B → NEW COMPLIANCE CHECK → C → D → E
 
 否则 replay/history 可能对不上。
 
-------------------------------------------------------------------------
 
-# Workflow Versioning
+## 解决方法一：Workflow Versioning
 
 最简单：
 
@@ -1267,32 +1266,31 @@ simple
 safe
 ```
 
-缺点：
+缺点：如果 compliance change 必须立刻作用于 existing workflows，就不够。
 
-如果 compliance change 必须立刻作用于 existing workflows，就不够。
+# 解决方法二：Workflow Migration / Patch
 
-------------------------------------------------------------------------
-
-# Workflow Migration / Patch
+可以把所有job停下来，patch再重新跑，因为temporal是会查history log的，再继续就好了。
 
 Durable engine 可以用 deterministic patch：
 
-``` text
-if patched("new-compliance-check"):
-    newBehavior()
-else:
-    legacyBehavior()
-```
+With durable execution engines, you'll often use a "patch" to decide deterministically which path a given workflow should take. The patched() call returns true for new executions (and for in-flight ones that reach this point for the first time), so they run the new behavior. Executions whose recorded history already extends past this point from running the old code return false and stay on the legacy behavior. That way a single deploy can serve both old and new workflows without breaking replay.
 
-核心思想：
+<pre>
+if (workflow.patched("change-behavior")) {
+  await a.newBehavior();    // new executions take this path
+} else {
+  await a.legacyBehavior(); // workflows that ran before the patch stay here
+}
+</pre>
 
-> **根据 workflow 已经记录的 history，确定这个 execution 应该继续走 old path 还是 new path，而且这个决定必须在 replay 时保持 deterministic。**
+核心思想：**根据 workflow 已经记录的 history，确定这个 execution 应该继续走 old path 还是 new path，而且这个决定必须在 replay 时保持 deterministic。**
 
 这避免 deploy 新代码后把正在运行的 workflows 弄坏。
 
 ------------------------------------------------------------------------
 
-# Deep Dive：Workflow History 太大怎么办？
+# Deep Dive：Workflow History 太大怎么办？"How do we keep the workflow state size in check?"
 
 Temporal recovery 要 replay history。
 
@@ -1314,9 +1312,7 @@ Event 1,000,000
 
 恢复越来越贵。
 
-第一步：
-
-> 不要把巨大 payload 塞进 workflow history。
+## 第一步：不要把巨大 payload 塞进 workflow history。
 
 尽量传：
 
@@ -1326,15 +1322,10 @@ document_id
 object_key
 ```
 
-而不是：
+而不是：100 MB object
 
-``` text
-100 MB object
-```
 
-------------------------------------------------------------------------
-
-# Continue-as-New
+## 第二步： Continue-as-New
 
 对于长期循环 workflow：
 
@@ -1362,9 +1353,7 @@ current state
 但 history 清空重新积累
 ```
 
-一句话：
-
-> **Continue-as-New = carry forward current state, drop old execution history.**
+一句话： **Continue-as-New = carry forward current state, drop old execution history.**
 
 ------------------------------------------------------------------------
 
@@ -1441,21 +1430,15 @@ Workflow Engine：
 所以真正的工程目标通常是：
 
 ``` text
-At-least-once attempts
-+
-Idempotent effect
-≈ Exactly-once business effect
+At-least-once attempts + Idempotent effect ≈ Exactly-once business effect
 ```
 
-------------------------------------------------------------------------
-
-# Idempotency Key
+## Idempotency Key
 
 例如：
 
 ``` text
-idempotency_key =
-order_123_confirmation_email
+idempotency_key = order_123_confirmation_email
 ```
 
 第一次：
@@ -1483,9 +1466,7 @@ check key
 
 仍然有 crash window。
 
-------------------------------------------------------------------------
-
-# IN_PROGRESS / COMPLETED Pattern
+## IN_PROGRESS / COMPLETED Pattern
 
 可以把状态变成：
 
@@ -1519,9 +1500,7 @@ IN_PROGRESS
 IN_PROGRESS
 ```
 
-意味着：
-
-> "我们不知道 email provider 到底有没有收到。"
+意味着： "我们不知道 email provider 到底有没有收到。"
 
 不要盲目再发，可以：
 
@@ -1533,17 +1512,12 @@ delayed retry with provider idempotency key
 
 这是比"建一个 dedup table"更成熟的回答。
 
-------------------------------------------------------------------------
 
-# Exactly-Once 最准确的说法
+## Exactly-Once 最准确的说法
 
-不要在 Senior 面试里轻易说：
+不要在 Senior 面试里轻易说： "Temporal guarantees exactly-once execution."
 
-> "Temporal guarantees exactly-once execution."
-
-更准确：
-
-> **Activity attempts may be at-least-once. We use idempotency to make repeated attempts produce an effectively exactly-once business effect.**
+更准确： **Activity attempts may be at-least-once. We use idempotency to make repeated attempts produce an effectively exactly-once business effect.**
 
 记忆：
 
