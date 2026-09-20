@@ -1,4 +1,4 @@
-# Multi-Step Processes / Saga / Durable Execution --- Senior SDE System Design 笔记
+# Multi-Step Processes / Saga / Durable Execution
 
 > 这类题的本质不是"怎么按顺序调用几个API"，而是：**一个业务流程跨越多个服务、可能持续几分钟到几天，中间任何机器、网络、第三方服务甚至人工步骤都可能失败，系统如何还能记住进度、正确重试、必要时撤销已经完成的步骤，并最终收敛到一个合理状态。**
 
@@ -901,9 +901,7 @@ Workflow wakes up
 continue
 ```
 
-所以：
-
-> **Durable wait ≠ thread sleeping.**
+所以： **Durable wait ≠ thread sleeping.**
 
 等待期间主要保存的是：
 
@@ -913,7 +911,7 @@ persisted state + durable timer
 
 ------------------------------------------------------------------------
 
-# 25. Signal 是什么？
+#### Signal 是什么？
 
 大白话： **Signal = 外部世界发给某个正在等待的 workflow 的"继续通知"。**
 
@@ -942,10 +940,9 @@ Workflow wakes up
 
 ------------------------------------------------------------------------
 
-# 26. Managed Workflow Systems
+## Orchestration实现方法二： Managed Workflow Systems
 
-另一类 orchestration 不是"代码式 Workflow"，而是定义 state machine /
-DAG。
+另一类 orchestration 不是"代码式 Workflow"，而是定义 state machine /DAG。
 
 典型：
 
@@ -970,11 +967,44 @@ Inventory
 
 通常通过 JSON/YAML/DSL 或 IaC 定义。
 
+Here's the same order fulfillment workflow in AWS Step Functions:
+<pre>
+{
+  "Comment": "Order fulfillment workflow",
+  "StartAt": "ProcessPayment",
+  "States": {
+    "ProcessPayment": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:123456789012:function:processPayment",
+      "Next": "CheckPaymentResult",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "Next": "PaymentFailed"
+        }
+      ]
+    },
+    "CheckPaymentResult": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.paymentResult.success",
+          "BooleanEquals": true,
+          "Next": "ReserveInventory"
+        }
+      ],
+      "Default": "PaymentFailed"
+    },
+    /** More and more lines of ugly, declarative JSON ... **/
+  }
+}
+</pre>
+
 ------------------------------------------------------------------------
 
-# 27. Temporal vs Step Functions
+### 两种实现方法的比较： Temporal vs Step Functions
 
-## Temporal
+#### Temporal
 
 ``` text
 Workflow = code
@@ -994,7 +1024,7 @@ Workflow = code
 -   自己运营 Temporal，或者使用 Temporal Cloud
 -   团队需要理解 deterministic replay model
 
-## Step Functions
+#### Step Functions
 
 ``` text
 Workflow = state machine
@@ -1011,14 +1041,11 @@ Workflow = state machine
 -   logic 必须适应 state-machine model
 -   相比普通代码表达能力受限
 
-面试里通常：
-
-> **具体选哪个没有"唯一正确答案"；重要的是你能解释 recovery
-> model、tradeoff 和为什么适合当前场景。**
+面试里通常： **具体选哪个没有"唯一正确答案"；重要的是你能解释 recovery model、tradeoff 和为什么适合当前场景。**
 
 ------------------------------------------------------------------------
 
-# 28. Airflow 为什么不完全一样？
+### Apache Airflow 为什么不完全一样？
 
 Airflow 很适合：
 
@@ -1057,7 +1084,7 @@ Order fulfillment / payment saga → Temporal / Step Functions 更自然
 
 ------------------------------------------------------------------------
 
-# 29. 什么时候应该想到 Workflow Engine？
+### 什么时候应该想到 Workflow Engine？
 
 看到这些词，脑子里亮灯：
 
@@ -1078,9 +1105,7 @@ audit history
 
 > "If X fails, undo Y."
 
-或者：
-
-> "We need all steps to eventually complete or compensate."
+或者："We need all steps to eventually complete or compensate."
 
 这是非常明显的 Saga / Workflow signal。
 
