@@ -1084,7 +1084,7 @@ Order fulfillment / payment saga → Temporal / Step Functions 更自然
 
 ------------------------------------------------------------------------
 
-### 什么时候应该想到 Workflow Engine？
+# 什么时候应该想到 Workflow Engine？
 
 看到这些词，脑子里亮灯：
 
@@ -1109,9 +1109,12 @@ audit history
 
 这是非常明显的 Saga / Workflow signal。
 
+<img width="735" height="576" alt="image" src="https://github.com/user-attachments/assets/c1cb8865-179b-4b04-a8e1-da852ee5e748" />
+
+
 ------------------------------------------------------------------------
 
-# 30. 什么时候不要用？
+# 什么时候不要用？
 
 Workflow engine 不是万能锤子。
 
@@ -1154,7 +1157,7 @@ Senior 的成熟表现是：
 
 ------------------------------------------------------------------------
 
-# 31. Deep Dive：Saga Coordinator Crash 怎么办？
+# Deep Dive：Saga Coordinator Crash 怎么办？
 
 问题：
 
@@ -1176,7 +1179,7 @@ Shipping not done
 
 所以需要：
 
-# Durable Progress
+## Durable Progress
 
 手写方案：
 
@@ -1204,7 +1207,7 @@ History
 
 ------------------------------------------------------------------------
 
-# 32. Deep Dive：Workflow Code 更新怎么办？
+# Deep Dive：Workflow Code 更新怎么办？
 
 这是 Senior/Staff 很喜欢问的。
 
@@ -1238,7 +1241,7 @@ A → B → NEW COMPLIANCE CHECK → C → D → E
 
 ------------------------------------------------------------------------
 
-# 33. Workflow Versioning
+# Workflow Versioning
 
 最简单：
 
@@ -1270,7 +1273,7 @@ safe
 
 ------------------------------------------------------------------------
 
-# 34. Workflow Migration / Patch
+# Workflow Migration / Patch
 
 Durable engine 可以用 deterministic patch：
 
@@ -1283,14 +1286,13 @@ else:
 
 核心思想：
 
-> **根据 workflow 已经记录的 history，确定这个 execution 应该继续走 old
-> path 还是 new path，而且这个决定必须在 replay 时保持 deterministic。**
+> **根据 workflow 已经记录的 history，确定这个 execution 应该继续走 old path 还是 new path，而且这个决定必须在 replay 时保持 deterministic。**
 
 这避免 deploy 新代码后把正在运行的 workflows 弄坏。
 
 ------------------------------------------------------------------------
 
-# 35. Deep Dive：Workflow History 太大怎么办？
+# Deep Dive：Workflow History 太大怎么办？
 
 Temporal recovery 要 replay history。
 
@@ -1332,7 +1334,7 @@ object_key
 
 ------------------------------------------------------------------------
 
-# 36. Continue-as-New
+# Continue-as-New
 
 对于长期循环 workflow：
 
@@ -1350,9 +1352,7 @@ fresh empty history
 current state
 ```
 
-注意：
-
-> **不是重新从业务 Step 1 开始。**
+注意： **不是重新从业务 Step 1 开始。**
 
 而是：
 
@@ -1364,12 +1364,11 @@ current state
 
 一句话：
 
-> **Continue-as-New = carry forward current state, drop old execution
-> history.**
+> **Continue-as-New = carry forward current state, drop old execution history.**
 
 ------------------------------------------------------------------------
 
-# 37. Deep Dive：External Events 怎么办？
+# Deep Dive：External Events 怎么办？
 
 例如：
 
@@ -1417,7 +1416,7 @@ no worker memory
 
 ------------------------------------------------------------------------
 
-# 38. Deep Dive："How do you make Step X exactly once?"
+# Deep Dive："How do you make Step X exactly once?"
 
 严格来说，跨网络很难获得真正的 exactly-once delivery。
 
@@ -1450,7 +1449,7 @@ Idempotent effect
 
 ------------------------------------------------------------------------
 
-# 39. Idempotency Key
+# Idempotency Key
 
 例如：
 
@@ -1486,7 +1485,7 @@ check key
 
 ------------------------------------------------------------------------
 
-# 40. IN_PROGRESS / COMPLETED Pattern
+# IN_PROGRESS / COMPLETED Pattern
 
 可以把状态变成：
 
@@ -1536,7 +1535,7 @@ delayed retry with provider idempotency key
 
 ------------------------------------------------------------------------
 
-# 41. Exactly-Once 最准确的说法
+# Exactly-Once 最准确的说法
 
 不要在 Senior 面试里轻易说：
 
@@ -1544,9 +1543,7 @@ delayed retry with provider idempotency key
 
 更准确：
 
-> **Activity attempts may be at-least-once. We use idempotency to make
-> repeated attempts produce an effectively exactly-once business
-> effect.**
+> **Activity attempts may be at-least-once. We use idempotency to make repeated attempts produce an effectively exactly-once business effect.**
 
 记忆：
 
@@ -1557,7 +1554,7 @@ At-least-once attempts + idempotency ✅
 
 ------------------------------------------------------------------------
 
-# 42. Choreography vs Workflow Engine 决策
+# Choreography vs Workflow Engine 决策
 
 ``` text
 Is it multi-step?
@@ -1584,7 +1581,7 @@ Is the flow moderate and services intentionally independent?
 
 ------------------------------------------------------------------------
 
-# 43. Queue vs Workflow Engine
+# Queue vs Workflow Engine
 
 这个特别容易混。
 
@@ -1625,7 +1622,7 @@ Workflow Engine 底层自己也通常会使用 queue。
 
 ------------------------------------------------------------------------
 
-# 44. Job Scheduler vs Workflow Engine
+# Job Scheduler vs Workflow Engine
 
 你刚学完 Job Scheduler，这两个也可以一起区分：
 
@@ -1731,7 +1728,7 @@ workers
 
 ------------------------------------------------------------------------
 
-# 47. 最重要的 6 个公式式记忆
+# 最重要的 6 个公式式记忆
 
 ``` text
 1. Multi-Service + Partial Failure
@@ -1769,7 +1766,7 @@ workers
 
 ------------------------------------------------------------------------
 
-# 48. 一张图串起整章
+#  一张图串起整章
 
 ``` text
 Business Process
@@ -1809,7 +1806,7 @@ Kafka              Workflow Engine
 
 ------------------------------------------------------------------------
 
-# 49. 最终大白话总结
+# 最终大白话总结
 
 > **普通代码的问题是：机器一死，脑子里的流程进度就没了；Saga
 > 解决"跨服务做了一半失败了怎么办"，靠 compensation
@@ -1823,7 +1820,7 @@ Kafka              Workflow Engine
 
 ------------------------------------------------------------------------
 
-# 50. Senior Interview 一段话版本
+# Senior Interview 一段话版本
 
 > **For a long-running process that spans multiple independently
 > committed services, I would model the operation as a saga rather than
