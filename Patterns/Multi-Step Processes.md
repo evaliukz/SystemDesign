@@ -1403,6 +1403,31 @@ no worker memory
 
 只有 durable persisted state。
 
+<pre>
+   const documentSigned = defineSignal<[SignatureData]>('documentSigned');
+
+// sendForSignature, sendReminder, etc. are proxied activities
+async function documentSigningWorkflow(docId: string) {
+  let signature: SignatureData | undefined;
+  setHandler(documentSigned, (data) => { signature = data; });
+
+  await sendForSignature(docId);
+
+  // Wait up to 30 days for the signature
+  if (!(await condition(() => signature !== undefined, '30 days'))) {
+    await sendReminder(docId);
+
+    // One more week, then give up
+    if (!(await condition(() => signature !== undefined, '7 days'))) {
+      await cancelDocument(docId);
+      return;
+    }
+  }
+
+  await processSignature(signature);
+}
+</pre>
+
 ------------------------------------------------------------------------
 
 # Deep Dive："How do you make Step X exactly once?"
