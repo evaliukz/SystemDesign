@@ -995,17 +995,10 @@ Redis Pub/Sub： **fire-and-forget**
 
 ## 8.2 Redis Streams
 
-需要的是：
+需要的是：append-only short-lived log
 
-```text
-append-only short-lived log
-```
+每个 token：XADD run:123 * token="hello"
 
-每个 token：
-
-```text
-XADD run:123 * token="hello"
-```
 
 产生 ID：
 
@@ -1039,23 +1032,11 @@ Chat Service
 Client
 ```
 
-Client/Chat Service 记住：
+Client/Chat Service 记住：last seen sequence / stream ID
 
-```text
-last seen sequence / stream ID
-```
+断线：lastSeen = 105
 
-断线：
-
-```text
-lastSeen = 105
-```
-
-重连：
-
-```text
-give me entries > 105
-```
+重连：give me entries > 105
 
 先 catch up：
 
@@ -1066,6 +1047,7 @@ give me entries > 105
 ```
 
 然后继续 live stream。
+
 
 ---
 
@@ -1078,11 +1060,9 @@ give me entries > 105
 原题 architecture：
 
 ```text
-Redis Stream
-= temporary streaming state
+Redis Stream = temporary streaming state
 
-Postgres
-= durable conversation state
+Postgres = durable conversation state
 ```
 
 generation 完成后：
@@ -1102,9 +1082,7 @@ TTL
 
 完成后很快回收。
 
-为什么？
-
-如果永久保存每个 token：
+为什么？如果永久保存每个 token：
 
 ```text
 120k streams
@@ -1114,13 +1092,9 @@ TTL
 
 成本和复杂度没有必要。
 
-题目明确不要求：
+题目明确不要求：durable persistence of every token.
 
-> durable persistence of every token.
-
-所以：
-
-> **Redis Stream protects short reconnect gaps; Postgres protects the final conversation.**
+所以： **Redis Stream protects short reconnect gaps; Postgres protects the final conversation.**
 
 ---
 
@@ -1156,17 +1130,13 @@ l
 o
 ```
 
-即：
-
-> **token delta / chunk delta**
-
-总量 O(N)。
-
-Senior candidate 如果主动说到这一点是很好的 bandwidth-awareness signal。
+即：**token delta / chunk delta** 总量 O(N)。Senior candidate 如果主动说到这一点是很好的 bandwidth-awareness signal。
 
 ---
 
 ## 完整 streaming path
+
+<img width="1264" height="593" alt="image" src="https://github.com/user-attachments/assets/5f788b38-2f10-487f-adb8-ed0e60f71904" />
 
 ```text
 Client
@@ -1204,19 +1174,15 @@ Postgres
 
 # 9.Deep Dive #3：GPU Scheduling
 
-现在隐藏着一句危险的话：
+现在隐藏着一句危险的话：Chat Service sends prompt to an inference worker
 
-```text
-Chat Service sends prompt to an inference worker
-```
-
-面试官应该问：
-
-> “What if every worker is busy?”
+面试官应该问： “What if every worker is busy?”
 
 GPU 不像普通 CPU web tier 可以瞬间 autoscale。
 
-所以：
+## 9.1. Worker Queue 到底解决什么？ - 削峰填谷
+
+Worker Queue = 在流量很快的前端和处理速度有限的 GPU 之间放一个“等候区”；请求先排队，GPU 有空再主动来拿。
 
 ```text
 Chat Service
@@ -1228,97 +1194,21 @@ Request Queue
 GPU Worker Pool
 ```
 
-Worker pull：
+它解决的是：
 
-```text
-I have capacity
-→ pull next request
-```
+Traffic spike → waiting instead of failure
 
-而不是 front end 强推。
+但没有解决：
 
----
+持续 overload → queue 无限增长
 
-# 21. Queue 到底解决什么？
+以及：
 
-不是简单一句：
+GPU utilization → 需要 batching 进一步优化。
 
-> “Queue makes system scalable.”
+### 但 Queue 不是魔法：sustained overload
 
-更准确：
-
-> **Queue decouples bursty arrival rate from bounded processing rate.**
-
-假设：
-
-```text
-incoming = temporarily 20k req/sec
-GPU service capacity = 15k req/sec
-```
-
-短暂 burst：
-
-```text
-Queue absorbs 5k/sec backlog
-```
-
-burst 过去：
-
-```text
-GPU drains backlog
-```
-
-于是：
-
-```text
-temporary overload
-→ increased queue latency
-```
-
-而不是：
-
-```text
-temporary overload
-→ immediate failure storm
-```
-
----
-
-# 22. 但 Queue 不是魔法：sustained overload
-
-这是面试官一定应该追问的。
-
-如果：
-
-```text
-arrival λ = 20k/s
-service μ = 15k/s
-```
-
-持续一分钟：
-
-```text
-backlog += 5k × 60
-        = 300k jobs
-```
-
-持续十分钟：
-
-```text
-3 million jobs
-```
-
-queue 只是把 failure 从：
-
-```text
-server overload
-```
-
-变成：
-
-```text
-unbounded waiting
-```
+queue 只是把 failure 从：server overload变成：unbounded waiting
 
 所以必须有：
 
@@ -1330,28 +1220,57 @@ Timeout / rejection
 Capacity-aware scheduling
 ```
 
-Senior candidate 应该意识到：
+Senior candidate 应该意识到：**A queue handles bursts, not permanent capacity shortage.** 这是一个非常重要的 grading point。
 
-> **A queue handles bursts, not permanent capacity shortage.**
+解决上一段 Worker Queue 留下来的两个问题：
 
-这是一个非常重要的 grading point。
+**GPU 一次只处理一个 request，利用率太低 → 用 Continuous Batching；
+Queue 可能无限增长 → 用 Backpressure / Admission Control**
 
 ---
 
-# 23. Admission Control
+## 9.2. Batching/Continous Batch： 为什么 GPU 不应该一个 request 一个 request 地做？
 
-系统应该能说：
+GPU 非常擅长并行计算。如果一次只让它给 Request A 生成一个 token：很多 GPU 计算能力其实没有被充分利用。
 
+所以更好的办法是：
 ```text
-“We are too busy.”
+GPU Batch
+
+Request A
+Request B
+Request C
+Request D
+
+一次 forward pass：
+
+             ONE forward pass
+                    ↓
+        ┌───────────┼───────────┐
+        ↓           ↓           ↓
+A → token 42   B → token 17   C → token 91   D → token 8
 ```
 
-而不是：
+也就是说：一次模型计算，同时让很多用户的回答各往前生成一个 token。这就是 batching。
 
-```text
-“Sure!”
-→ queue for 5 minutes
-```
+普通 batching 有一个很大的问题。
+
+假设：
+
+Batch:
+A → 需要生成 100 tokens
+B → 需要生成 500 tokens
+C → 需要生成 20 tokens
+D → 需要生成 1000 tokens
+
+如果必须等整个 batch 全部完成。**Continuous batching核心思想非常简单：谁完成了，立刻把谁踢出去，再从 Queue 拉一个新的 request 填进来。**
+
+
+## 9.3 Backpressure + Admission Control 又在解决什么？
+
+Backpressure： Queue可能会越来越长。Queue 本身不能创造 GPU capacity。所以必须给 Queue 设置上限：
+
+系统应该能说：“We are too busy.” 而不是：“Sure!”→ queue for 5 minutes
 
 可以根据：
 
@@ -1372,51 +1291,15 @@ degrade
 reject 429/503
 ```
 
-这叫：
+这叫： **load shedding / admission control**
 
-> **load shedding / admission control**
+**宁可快速告诉一部分用户“现在太忙”，也不要接受无限多请求，然后所有人一起等到系统崩掉。**
 
 作为 interviewer，candidate 如果只会不断加 queue、cache、replica，而不讨论 overload behavior，通常还没有达到很成熟的 Senior 系统思维。
 
 ---
 
-# 24. GPU 为什么需要 batching？
-
-这是这道题最 AI-infra 的部分。
-
-非常大白话：
-
-GPU memory 里放着巨大的 model weights。
-
-每生成一个 token，需要使用大量 weights 做 forward pass。
-
-如果只服务一个 sequence：
-
-```text
-load/use huge model weights
-→ produce 1 token
-```
-
-GPU 的 arithmetic capacity 没被充分利用。
-
-如果同时处理很多 sequences：
-
-```text
-same model weights
-     ↓
-sequence A → next token
-sequence B → next token
-sequence C → next token
-...
-```
-
-一次 weight movement 可以服务更多计算。
-
-这就是 batching 带来的 throughput 提升。
-
----
-
-# 25. Prefill vs Decode —— interviewer 最好额外知道
+# Prefill vs Decode —— interviewer 最好额外知道
 
 原材料没有重点展开，但你作为 interviewer 应该知道这个 distinction。
 
@@ -1459,65 +1342,8 @@ Decode 常受到 memory bandwidth / KV cache 等因素强烈影响。
 
 ---
 
-# 26. Fixed Batching 的问题
 
-假设 batch：
-
-```text
-A → 10 tokens
-B → 20 tokens
-C → 2000 tokens
-D → 50 tokens
-```
-
-fixed batch 如果必须一起结束：
-
-```text
-A done
-B done
-D done
-
-but batch waits for C
-```
-
-大量 capacity 被浪费。
-
----
-
-# 27. Continuous Batching
-
-核心：
-
-> **谁完成谁立即退出，新 request 立即补进 batch。**
-
-例如：
-
-```text
-t0:
-[A B C D]
-
-A finishes
-
-t1:
-[E B C D]
-
-B finishes
-
-t2:
-[E F C D]
-```
-
-batch 尽量保持满。
-
-生产 inference engines（例如 vLLM/TGI 类系统）会使用类似思想提高 throughput。
-
-一句话：
-
-> **Queue keeps workers fed; continuous batching keeps the GPU itself fed.**
-
----
-
-# 28. Latency vs Throughput Trade-off
+# Latency vs Throughput Trade-off
 
 batch 越大：
 
@@ -1556,7 +1382,7 @@ fairness
 
 ---
 
-# 29. Deep Dive #4：Multi-Tenant Fairness
+# 10. Deep Dive #4：Multi-Tenant Fairness
 
 现在有：
 
@@ -1571,48 +1397,24 @@ Pro
 问题：
 
 ```text
-User A:
-100 concurrent 30k-token requests
+User A: 100 concurrent 30k-token requests
 
-User B:
-1 short question
+User B: 1 short question
 ```
 
-如果 FIFO：
-
-```text
-A 可以占满 queue / GPU
-```
-
-所以需要 fairness。
+如果 FIFO：A 可以占满 queue / GPU，所以需要 fairness。
 
 ---
 
-# 30. 为什么 global rate limit 不够？
+## 10.1 为什么 global rate limit 不够？
 
-例如：
+例如Global limit = 20k requests/sec
 
-```text
-Global limit = 20k requests/sec
-```
+某个用户：19k requests/sec
 
-某个用户：
+剩下所有用户：1k， global rate limit 并没有解决 noisy neighbor。
 
-```text
-19k requests/sec
-```
-
-剩下所有用户：
-
-```text
-1k
-```
-
-global rate limit 并没有解决 noisy neighbor。
-
----
-
-# 31. Per-user concurrency limit
+# 10.2  Per-user concurrency limit
 
 例如：
 
@@ -1622,31 +1424,17 @@ Plus → 5
 Pro → 20
 ```
 
-Redis：
+Redis：active_runs:{userId}
 
-```text
-active_runs:{userId}
-```
+开始：INCR
 
-开始：
-
-```text
-INCR
-```
-
-结束/cancel：
-
-```text
-DECR
-```
+结束/cancel：DECR
 
 这至少防止单个用户独占 worker pool。
 
 但还不够。
 
----
-
-# 32. 为什么 request count 不是 GPU cost？
+### 为什么 request count 不是 GPU cost？
 
 两个请求：
 
@@ -1660,33 +1448,15 @@ input 25,000 tokens
 output 10,000 tokens
 ```
 
-都是：
+都是：1 request，成本却完全不同。
 
-```text
-1 request
-```
+所以：**rate-limit the scarce resource, not merely the API call.**
 
-成本却完全不同。
+本题 proxy：tokens
 
-所以：
+###  10.3 Token-based quota
 
-> **rate-limit the scarce resource, not merely the API call.**
-
-本题 proxy：
-
-```text
-tokens
-```
-
----
-
-# 33. Token-based quota
-
-可以：
-
-```text
-Token Bucket per user
-```
+可以：Token Bucket per user
 
 比如：
 
@@ -1707,13 +1477,9 @@ queue priority
 
 Input token 数在 prompt assembly 后已知。
 
-Output token 未知。
+Output token 未知。怎么办？
 
-怎么办？
-
----
-
-# 34. Reserve max output
+### 10.4 Reserve max output
 
 例如：
 
@@ -1722,43 +1488,23 @@ input = 2,000 tokens
 max_output = 4,000
 ```
 
-admission 时 reserve：
+admission 时 reserve：6,000
 
-```text
-6,000
-```
+最后实际：output = 1,200
 
-最后实际：
+退回：2,800
 
-```text
-output = 1,200
-```
+好处：不会生成到一半突然发现 quota 没了，然后硬砍 response。
 
-退回：
-
-```text
-2,800
-```
-
-好处：
-
-> 不会生成到一半突然发现 quota 没了，然后硬砍 response。
-
-坏处：
-
-> worst-case reservation 比较保守，会降低用户可并发吞吐。
+坏处：worst-case reservation 比较保守，会降低用户可并发吞吐。
 
 这就是标准 trade-off。
 
 ---
 
-# 35. Tier-aware Priority Queue
+### Tier-aware Priority Queue
 
-现在 queue：
-
-```text
-Priority Queue
-```
+现在 queue：Priority Queue
 
 例如概念上：
 
@@ -1770,11 +1516,7 @@ Free
 
 但 **strict priority 是危险的**。
 
-如果 Pro 永远很多：
-
-```text
-Free → starvation
-```
+如果 Pro 永远很多：Free → starvation
 
 所以生产系统更可能使用：
 
@@ -1799,30 +1541,23 @@ per-tier quotas
 
 ---
 
-# 36. Fairness 不等于 Priority
+### Fairness 不等于 Priority
 
 这是你作为 interviewer 很值得掌握的 distinction：
 
 ```text
-Priority
-= 谁先
+Priority= 谁先
 
-Fairness
-= 谁不能无限饿死别人
+Fairness= 谁不能无限饿死别人
 
-Quota
-= 谁最多能用多少
+Quota= 谁最多能用多少
 
-Admission control
-= 系统什么时候不再接新工作
+Admission control= 系统什么时候不再接新工作
 
-Scheduling
-= 接下来的 GPU capacity 分给谁
+Scheduling = 接下来的 GPU capacity 分给谁
 ```
 
-很多 candidate 会把这些混成“rate limiter”。
-
-你可以据此追问。
+很多 candidate 会把这些混成“rate limiter”。你可以据此追问。
 
 
 |      | Load Balancer                | Rate Limiter                |
@@ -1847,7 +1582,7 @@ Users -------> 请求能不能进？
 ```
 ---
 
-# 37. Deep Dive #5：Conversation 越来越长
+# 11. Deep Dive #5：Conversation 越来越长
 
 Naive：
 
@@ -1876,13 +1611,9 @@ Turn 50:
 
 ---
 
-# 38. 最简单方案：Truncation
+## 10.1 最简单方案：Truncation
 
-只留：
-
-```text
-last N messages
-```
+只留：last N messages
 
 优点：
 
@@ -1892,17 +1623,13 @@ bounded context
 bounded cost
 ```
 
-缺点：
-
-```text
-assistant suddenly forgets old facts
-```
+缺点：assistant suddenly forgets old facts
 
 所以只能算 baseline。
 
 ---
 
-# 39. Prefix / KV Caching
+## 10.2 Prefix / KV Caching
 
 这是本题很重要的高级点。
 
@@ -1934,25 +1661,11 @@ C
 
 大量 prefix 完全一样。
 
-LLM 处理 token 后会产生 attention 的 intermediate state：
+LLM 处理 token 后会产生 attention 的 intermediate state：KV cache
 
-```text
-KV cache
-```
+如果 prefix 不变：System + A + B,没必要每次重新计算。
 
-如果 prefix 不变：
-
-```text
-System + A + B
-```
-
-没必要每次重新计算。
-
-可以 reuse cached prefix state，只计算：
-
-```text
-new tail
-```
+可以 reuse cached prefix state，只计算：new tail
 
 所以：
 
@@ -1963,11 +1676,7 @@ prefix caching
 → lower cost
 ```
 
----
-
-# 40. Prefix cache 最大的限制
-
-不是无限 memory。
+Prefix cache 最大的限制,不是无限 memory。
 
 GPU memory 还需要：
 
@@ -1977,34 +1686,22 @@ active KV caches
 batch working state
 ```
 
-所以 prefix cache 会 eviction：
-
-```text
-LRU-like
-```
+所以 prefix cache 会 eviction：LRU-like
 
 用户隔一天回来：
 
 ```text
-cache cold
-→ rebuild
+cache cold → rebuild
 ```
 
-因此它是：
+因此它是：performance optimization
 
-```text
-performance optimization
-```
 
-不是：
-
-```text
-durable memory
-```
+不是：durable memory
 
 ---
 
-# 41. Conversation-aware routing
+# 10.3 Conversation-aware routing
 
 既然：
 
@@ -2047,33 +1744,15 @@ or route to cold B?
 
 这就是很好的高级追问。
 
----
+## 10.4 Summarization: Prefix cache 解决不了 context-window ceiling
 
-# 42. Prefix cache 解决不了 context-window ceiling
+即使：1 million old tokens are free to recompute
 
-即使：
+如果模型 context window 只有：128k 还是放不进去。
 
-```text
-1 million old tokens are free to recompute
-```
+所以需要：Summarization
 
-如果模型 context window 只有：
-
-```text
-128k
-```
-
-还是放不进去。
-
-所以需要：
-
-```text
-Summarization
-```
-
----
-
-# 43. Rolling Summary
+### Rolling Summary
 
 Prompt 变成：
 
@@ -2108,39 +1787,21 @@ bounded context
 +
 reasonable memory fidelity
 ```
+Summarization 的问题
 
----
+不是免费的：extra model call
 
-# 44. Summarization 的问题
-
-不是免费的：
-
-```text
-extra model call
-```
-
-也不是 lossless：
-
-```text
-old detail may disappear
-```
+也不是 lossless：old detail may disappear
 
 还有一个很 subtle 的 interaction：
 
 如果每轮都 rewrite summary：
 
 ```text
-prefix changes
-→ prefix cache invalidated
+prefix changes → prefix cache invalidated
 ```
 
-所以可能：
-
-```text
-summary every K turns
-```
-
-而不是每 turn。
+所以可能：summary every K turns, 而不是每 turn。
 
 这是一个非常漂亮的 cross-layer trade-off：
 
@@ -2156,52 +1817,27 @@ cost
 
 ---
 
-# 45. Cancellation
+# 12. Cancellation
 
-用户点：
+用户点：Stop generating
 
-```text
-Stop generating
-```
-
-SSE 是：
-
-```text
-server → client
-```
+SSE 是：server → client
 
 所以不能指望 SSE 自己承担 client control path。
 
-单独：
+单独：POST /runs/{runId}/cancel
 
-```http
-POST /runs/{runId}/cancel
-```
 
-Chat Service：
+Chat Service：Run.status = CANCELLED
 
-```text
-Run.status = CANCELLED
-```
+然后向 worker 发：cancel signal
 
-然后向 worker 发：
-
-```text
-cancel signal
-```
-
-worker 在 token/batch boundary 检查：
-
-```text
-cancelled?
-→ remove sequence
-```
-
+worker 在 token/batch boundary 检查：cancelled? → remove sequence
 立即释放 GPU capacity。
 
 ---
 
-# 46. Disconnect != Cancel
+## Disconnect != Cancel
 
 这是很重要的 semantics。
 
@@ -2222,9 +1858,7 @@ cancel generation
 所以：
 
 ```text
-network disconnect
-≠
-user intent to cancel
+network disconnect ≠ user intent to cancel
 ```
 
 generation 可以继续。
@@ -2243,7 +1877,7 @@ fetch final Message from Postgres
 
 ---
 
-# 47. Final Architecture
+# Final Architecture
 
 ```text
                          +----------------------+
@@ -2319,7 +1953,7 @@ resume sequence
 
 ---
 
-# 48. End-to-End：一次 prompt 到底发生什么？
+# End-to-End：一次 prompt 到底发生什么？
 
 假设用户：
 
@@ -2490,11 +2124,9 @@ TTL expires
 
 ---
 
-# 50. Redis Stream 的一个 subtle point
+# Redis Stream 的一个 subtle point
 
-Candidate 说：
-
-> “Redis Streams gives exactly-once tokens.”
+Candidate 说：“Redis Streams gives exactly-once tokens.”
 
 你应该警觉。
 
@@ -2515,23 +2147,15 @@ connection dies
 replay token
 ```
 
-所以 client 最好根据：
+所以 client 最好根据：sequence ID deduplicate。
 
-```text
-sequence ID
-```
-
-deduplicate。
-
-更准确：
-
-> **At-least-once delivery + sequence-based dedup can provide exactly-once-like rendering.**
+更准确： **At-least-once delivery + sequence-based dedup can provide exactly-once-like rendering.**
 
 不要随便承诺 distributed exactly-once。
 
 ---
 
-# 51. 一个更深入的 Scheduler 思维模型
+# 一个更深入的 Scheduler 思维模型
 
 Scheduler 实际上可能优化多个 objective：
 
@@ -2671,7 +2295,7 @@ DB is system of record for final message
 
 ---
 
-# 54. Level 3：GPU / AI Infra
+# Level 3：GPU / AI Infra
 
 ### Q8
 Why queue before GPUs?
@@ -2730,7 +2354,7 @@ TTFT
 
 ---
 
-# 55. Level 4：Fairness
+# Level 4：Fairness
 
 ### Q12
 Why isn't requests-per-second a good quota?
@@ -2766,7 +2390,7 @@ not strict infinite priority
 
 ---
 
-# 56. Level 5：Conversation Context
+# Level 5：Conversation Context
 
 ### Q15
 Why not send full history forever?
@@ -2823,7 +2447,7 @@ may invalidate prefix cache
 
 ---
 
-# 57. Level 6：非常好的高级追问
+# Level 6：非常好的高级追问
 
 ### Q20
 User closes browser. Should generation stop?
@@ -2867,7 +2491,7 @@ idempotent cancel
 
 ---
 
-# 58. Candidate 常见“听起来高级但其实不够”的回答
+# Candidate 常见“听起来高级但其实不够”的回答
 
 ## 1. “Use Kafka for everything.”
 
@@ -2886,27 +2510,19 @@ consumer semantics
 
 可能比 short-lived Redis Stream 重。
 
-重点不是 Kafka 错，而是：
-
-> 是否匹配 problem shape？
+重点不是 Kafka 错，而是：是否匹配 problem shape？
 
 ---
 
 ## 2. “Use WebSocket because real time.”
 
-追：
-
-> Do we need bidirectional communication?
-
-看他能不能解释。
+追： Do we need bidirectional communication?看他能不能解释。
 
 ---
 
 ## 3. “Autoscale GPUs.”
 
-追：
-
-> How quickly can GPU capacity actually come online, and what happens before then?
+追：How quickly can GPU capacity actually come online, and what happens before then?
 
 如果没有 queue/admission/backpressure 思维，不够成熟。
 
@@ -2914,9 +2530,7 @@ consumer semantics
 
 ## 4. “Use Redis cache.”
 
-追：
-
-> What exactly is the key/value? What failure or latency are you fixing?
+追： What exactly is the key/value? What failure or latency are you fixing?
 
 避免 buzzword architecture。
 
@@ -2924,23 +2538,19 @@ consumer semantics
 
 ## 5. “Use rate limiting.”
 
-追：
-
-> Requests or tokens? Per user or global? How does tiering work?
+追 Requests or tokens? Per user or global? How does tiering work?
 
 ---
 
 ## 6. “Use a queue.”
 
-追：
-
-> What happens when arrival rate exceeds service rate for 20 minutes?
+追 What happens when arrival rate exceeds service rate for 20 minutes?
 
 这是非常有效的 Senior probe。
 
 ---
 
-# 59. Senior Candidate 应该主动识别什么？
+# Senior Candidate 应该主动识别什么？
 
 按原题期望，Senior 不应该把大量时间花在 CRUD HLD。
 
@@ -2962,19 +2572,15 @@ fairness
 conversation cost
 ```
 
-一个强 Senior 往往会主动说：
+一个强 Senior 往往会主动说： “The GPU pool is the scarce resource, so I want admission control and a queue in front of inference.”
 
-> “The GPU pool is the scarce resource, so I want admission control and a queue in front of inference.”
-
-或者：
-
-> “If the serving instance holding the SSE connection dies, we need resumable stream state independent of that instance.”
+或者：“If the serving instance holding the SSE connection dies, we need resumable stream state independent of that instance.”
 
 这些是非常好的 ownership signal。
 
 ---
 
-# 60. Mid-level vs Senior vs Strong Senior
+# Mid-level vs Senior vs Strong Senior
 
 ## Mid-level
 
@@ -3112,17 +2718,13 @@ prefix caching + summary
 
 ## 42–45 min — Failure / wrap-up
 
-问一个 killer question：
+问一个 killer question: “Walk me through what happens if the Chat Service dies after the user has already seen 300 tokens.”
 
-> “Walk me through what happens if the Chat Service dies after the user has already seen 300 tokens.”
-
-或者：
-
-> “Traffic is 30% above GPU capacity for 20 minutes. What happens?”
+或者： “Traffic is 30% above GPU capacity for 20 minutes. What happens?”
 
 ---
 
-# 62. Interviewer Rubric
+# Interviewer Rubric
 
 不要简单按“有没有说 Redis”打分。
 
@@ -3152,7 +2754,7 @@ prefix caching + summary
 
 ---
 
-# 63. 你作为面试官最需要掌握的 10 个 distinction
+# 你作为面试官最需要掌握的 10 个 distinction
 
 ```text
 1. TTFT
