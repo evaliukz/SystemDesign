@@ -39,7 +39,12 @@
 
 ### 配图理解
 
-![示意图](images/07-cap-theorem-figure-03-1.png)
+```mermaid
+flowchart LR
+    UserA["美国用户"] --> US["美国服务器<br/>本地数据副本"]
+    UserB["欧洲用户"] --> EU["欧洲服务器<br/>本地数据副本"]
+    US <-->|复制更新| EU
+```
 
 ## 2. C：Consistency
 
@@ -98,7 +103,12 @@ CAP 的 C 指线性一致性：一次写入成功后，后来开始的读取必�
 
 ### 配图理解
 
-![示意图](images/07-cap-theorem-figure-04-1.png)
+```mermaid
+flowchart LR
+    UserA["美国用户"] --> US["美国服务器<br/>本地数据副本"]
+    UserB["欧洲用户"] --> EU["欧洲服务器<br/>本地数据副本"]
+    US -.->|网络分区：消息无法送达| EU
+```
 
 ## 5. CP 与 AP
 

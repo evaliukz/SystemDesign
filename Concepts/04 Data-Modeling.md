@@ -1,6 +1,9 @@
 # 一、为什么要设计数据库？
 
-![架构示意图](images/04-data-modeling-figure-02-1.png)
+```mermaid
+flowchart LR
+    DB[(PostgreSQL)]
+```
 
 
 先记住这章的设计顺序：先找实体（Entity）和它们的关系，再用主键/外键表达关系；默认规范化（Normalization），按实际查询建立索引（Index），最后根据规模与性能需要考虑反规范化（Denormalization）和分片（Sharding）。
@@ -481,7 +484,12 @@ Eva最近帖子
 
 # 十二、Sharding（分库）
 
-![架构示意图](images/04-data-modeling-figure-18-1.png)
+```mermaid
+flowchart LR
+    DB[(Original Database：容量已满)] --> S1["Shard 1：一段 key 范围"]
+    DB --> S2["Shard 2：另一段 key 范围"]
+    DB --> S3["Shard 3：另一段 key 范围"]
+```
 
 
 假设：
@@ -616,7 +624,13 @@ MongoDB 可以将订单与有限数量的商品明细放在一个文档内，一
 
 ## 3. Key-value Store：像凭号码取快递
 
-![架构示意图](images/04-data-modeling-figure-07-1.png)
+```mermaid
+flowchart LR
+    App["Application"] -->|按 key 查询| KV[(Key-value store)]
+    KV -->|命中| App
+    KV -->|未命中| DB[(PostgreSQL：权威数据)]
+    DB -->|返回并回填| KV
+```
 
 Redis 用 user:123 找到对应 value 很方便，却不天然适合任意字段关联查询。作为缓存时，PostgreSQL 仍是权威来源；缓存丢失可以重建。作为主存储则必须明确持久化和故障恢复要求。
 
@@ -628,7 +642,13 @@ Cassandra 可以用 user_id 作为 partition key，created_at 与 post_id 作为
 
 ## 5. Graph Database：像一张朋友圈关系网
 
-![架构示意图](images/04-data-modeling-figure-10-1.png)
+```mermaid
+flowchart LR
+    U1((User 1)) -->|Posted| P1((My first post))
+    U1 -->|Posted| P2((Hello world!))
+    U1 -->|Liked| P3((Another post))
+    U2((User 2)) -->|Posted| P3
+```
 
 找朋友的朋友、权限继承路径时，节点和边是自然表达。普通关系库也能通过 JOIN 或递归查询实现，但多跳遍历可能更复杂。图数据库不是所有社交系统的默认选择。
 
@@ -665,7 +685,15 @@ CREATE INDEX posts_author_time ON posts(user_id, created_at DESC, post_id DESC);
 
 # 面试最后一分钟
 
-![架构示意图](images/04-data-modeling-figure-20-1.png)
+```mermaid
+flowchart LR
+    Access["先看 Access Patterns（访问模式）"] --> Model["建模 Entities、Relationships 和约束"]
+    Model --> Normalize["默认先规范化"]
+    Normalize --> Index["为关键查询建立 Index"]
+    Index --> Bottleneck{"测量后仍有瓶颈？"}
+    Bottleneck -->|否| Keep["保持简单"]
+    Bottleneck -->|是| Scale["按需要反规范化或 Sharding"]
+```
 
 > I would start with the access patterns and model entities, relationships, and invariants in PostgreSQL. I would add indexes for the critical queries, then denormalize or shard only when the workload justifies the additional complexity.
 

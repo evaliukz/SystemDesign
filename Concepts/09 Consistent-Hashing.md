@@ -4,11 +4,6 @@
 
 # 1. Consistent Hashing 要解决什么问题？
 
-![架构示意图](images/09-consistent-hashing-figure-02-1.png)
-
-![架构示意图](images/09-consistent-hashing-figure-02-2.png)
-
-
 假设我们正在设计一个类似 Ticketmaster 的票务系统。
 
 最开始只有一台数据库：
@@ -42,6 +37,13 @@ Pricing
 Database 1
 Database 2
 Database 3
+```
+
+```mermaid
+flowchart LR
+    App["Application Server"] --> DB1[(Database 1)]
+    App --> DB2[(Database 2)]
+    App --> DB3[(Database 3)]
 ```
 
 这就是：
@@ -96,7 +98,14 @@ Event 9012 -> DB 2
 
 ## 2.1 Hash Function 在做什么？
 
-![架构示意图](images/09-consistent-hashing-figure-04-1.png)
+```mermaid
+flowchart LR
+    Event["Event ID"] --> Hash["hash(event_id)"]
+    Hash --> Mod["取模：% 3"]
+    Mod --> DB0[(Database 0)]
+    Mod --> DB1[(Database 1)]
+    Mod --> DB2[(Database 2)]
+```
 
 Hash Function 像一个固定的“号码转换器”。
 
@@ -153,7 +162,14 @@ Event 1234 在 DB 1
 
 # 3. Modulo Hashing 最大的问题：N 不能轻易变化
 
-![架构示意图](images/09-consistent-hashing-figure-06-1.png)
+```mermaid
+flowchart LR
+    Key["同一个 Event ID"] --> Hash["hash(event_id)"]
+    Hash --> Old["% 3：旧数据库映射"]
+    Hash --> New["% 4：新增数据库后的映射"]
+    Old --> Change["许多 Key 会被分配到不同数据库"]
+    New --> Change
+```
 
 问题出现在：
 
@@ -271,7 +287,14 @@ DB 2 的数据去 DB 0
 
 # 4. 删除节点也有相同问题
 
-![架构示意图](images/09-consistent-hashing-figure-07-1.png)
+```mermaid
+flowchart LR
+    Key["同一个 Event ID"] --> Hash["hash(event_id)"]
+    Hash --> Before["3 个节点：% 3"]
+    Hash --> After["节点故障后：% 2"]
+    Before --> Remap["映射规则改变，许多 Key 需要重新分配"]
+    After --> Remap
+```
 
 
 假设有一台数据库挂了。

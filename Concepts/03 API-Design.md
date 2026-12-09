@@ -59,8 +59,6 @@ API就是：
 
 ## API 选型地图
 
-![API 选型流程图](images/03-api-design-api-protocol-flowchart.png)
-
 这张图先问调用者是谁：内部服务可考虑 RPC；外部客户端如果需要灵活取字段，可考虑 GraphQL，否则 REST 是常见起点。图中跨页的分支在 PDF 打印时被截断，下面用完整逻辑补充：
 
 ```mermaid

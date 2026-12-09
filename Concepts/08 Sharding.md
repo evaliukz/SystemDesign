@@ -61,7 +61,12 @@ Sharding 就是数据库的横向扩容方法。
 
 # 2. Partitioning 和 Sharding 有什么区别？
 
-![架构示意图](images/08-sharding-figure-03-1.png)
+```mermaid
+flowchart LR
+    Original[(单个已接近容量上限的数据库)] --> S1["Shard 1：一部分数据"]
+    Original --> S2["Shard 2：一部分数据"]
+    Original --> S3["Shard 3：一部分数据"]
+```
 
 
 这两个词经常混用，但严格来说不完全一样。
@@ -1143,7 +1148,13 @@ Consistent Hashing 不是万能的。
 
 ## 21.1 不能解决 Hot Key
 
-![架构示意图](images/08-sharding-figure-10-1.png)
+```mermaid
+flowchart LR
+    Requests["Taylor Swift 的大量请求"] --> Key["同一个热门 User ID"]
+    Key -->|Hash 后仍是同一个分片键| ShardA["Shard A：约 1M rps"]
+    Other1["其他 Key 的请求"] -->|Hash 路由| ShardB["Shard B：约 1k rps"]
+    Other2["其他 Key 的请求"] -->|Hash 路由| ShardC["Shard C：约 1k rps"]
+```
 
 
 假设 Taylor Swift 的 User ID Hash 到 Shard A。
@@ -1184,7 +1195,16 @@ Hash Function 只能决定这个 Key 去哪台机器，不能把一个 Key 自�
 
 ## 21.2 不能自动解决 Cross-Shard Query
 
-![架构示意图](images/08-sharding-figure-12-1.png)
+```mermaid
+flowchart LR
+    App["查询全局 Top 10"] --> S1["Shard 1：取本地 Top 10"]
+    App --> S2["Shard 2：取本地 Top 10"]
+    App --> S3["Shard 3：取本地 Top 10"]
+    S1 --> Merge["合并最多 30 条候选"]
+    S2 --> Merge
+    S3 --> Merge
+    Merge --> Rank["全局排序并返回 Top 10"]
+```
 
 
 例如按 `user_id` Sharding：

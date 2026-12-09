@@ -308,7 +308,14 @@ flowchart LR
 
 # 6. B-Tree Index ⭐ 最重要
 
-![架构示意图](images/05-database-indexing-figure-05-1.png)
+```mermaid
+flowchart TD
+    Root["Root page：20 | 50 | 90"]
+    Root --> L1["Leaf page：5 | 8 | 10"]
+    Root --> L2["Leaf page：35"]
+    Root --> L3["Leaf page：55 | 67"]
+    Root --> L4["Leaf page：91 | 100 | 102"]
+```
 
 
 绝大多数传统关系型数据库的默认 Index 都基于：
@@ -539,11 +546,6 @@ B-Tree：
 
 # 9. LSM Tree（Log-Structured Merge Tree）
 
-![架构示意图](images/05-database-indexing-figure-09-1.png)
-
-![架构示意图](images/05-database-indexing-figure-10-1.png)
-
-
 B-Tree 很适合读。
 
 但有些系统：
@@ -586,11 +588,13 @@ LSM Tree
 
 ```mermaid
 flowchart LR
-    Write["Write"] --> MemTable["Memory: MemTable"]
-    MemTable -->|满了，Flush| SSTable["Disk: immutable SSTable"]
-    SSTable --> More["多个 SSTables"]
-    More --> Compaction["Background Compaction"]
-    Compaction --> Merged["更少、更有序的 SSTables"]
+    Write["Incoming write"] --> WAL["Append to Write-Ahead Log"]
+    Write --> MemTable["Memory：MemTable（有序结构）"]
+    MemTable -->|满了，Flush| SSTable1["Immutable SSTable：有序 Segment"]
+    MemTable -->|后续 Flush| SSTable2["Another sorted Segment"]
+    SSTable1 --> Compaction["Background Compaction"]
+    SSTable2 --> Compaction
+    Compaction --> Merged["更少、更新且有序的 SSTables"]
 ```
 
 ---
@@ -697,11 +701,6 @@ LevelDB
 ---
 
 # 11. Hash Index (Interview不常见)
-
-![架构示意图](images/05-database-indexing-figure-12-1.png)
-
-
-
 
 Hash Index：
 
@@ -955,7 +954,13 @@ Design Twitter Search
 
 # 14. Composite Index（复合索引）⭐ 面试高频
 
-![架构示意图](images/05-database-indexing-figure-30-1.png)
+```mermaid
+flowchart TD
+    Query["WHERE user_id = 123<br/>AND created_at > 2024-01-01"] --> Root["Composite B-tree root：(120, 130)"]
+    Root --> Left["Leaf：101、119 的记录"]
+    Root --> Right["Leaf：122、123、125 的记录"]
+    Right --> Match["命中：(123, 2024-01-02)<br/>(123, 2024-01-03)"]
+```
 
 
 Composite Index：
@@ -1272,9 +1277,25 @@ flowchart LR
 
 # 19. Index 类型总表 ⭐
 
-![架构示意图](images/05-database-indexing-figure-33-1.png)
+```mermaid
+flowchart TD
+    Need{"需要快速查数据？"} -->|否| Scan["Full Table Scan"]
+    Need -->|是| Large{"表是否大于约 10k 行？"}
+    Large -->|否| Scan
+    Large -->|是| Type{"主要查询什么？"}
+    Type -->|全文搜索| Inverted["Inverted Index"]
+    Type -->|地理位置| Geo["Geospatial Index"]
+    Type -->|内存中的精确匹配| Hash["Hash Index"]
+    Type -->|其他常见查询| BTree["B-Tree"]
+```
 
-![架构示意图](images/05-database-indexing-figure-34-1.png)
+> 图中的 10k 行只是帮助理解的粗略示意，不是通用的建索引阈值；实际要看查询计划和测量结果。
+
+```mermaid
+flowchart TD
+    Multi{"经常一起查询多个列？"} -->|是| Composite["考虑 Composite Index"]
+    Heavy{"少数列被大量读取？"} -->|是| Covering["考虑 Covering Index"]
+```
 
 
 | Index                  | 核心特点                                         | 最适合                  | 不适合                  | 大白话            |

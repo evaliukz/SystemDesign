@@ -103,13 +103,6 @@ flowchart TD
 
 Cache-Aside 的意思是应用（Application）自己先查 Cache（缓存）；没命中时再查 Database（数据库），并把查到的数据写回 Cache。它就像：**冰箱没有可乐，我才去超市买；买回来以后顺便放进冰箱。**
 
- 
-
-![缓存架构示意图](images/06-caching-figure-08-1.png)
-
-
-
-
 流程：
 
 ```mermaid
@@ -134,11 +127,6 @@ flowchart TD
 Write-Through 的意思是：
 
 应用只写 Cache，Cache 再同步写 Database。只有 Cache 和 Database 都写成功，写操作才算完成。
-
-
-
-![缓存架构示意图](images/06-caching-figure-10-1.png)
-
 
 
 
@@ -302,11 +290,6 @@ Write-Behind，也叫 Write-Back。
 
 
 
-![缓存架构示意图](images/06-caching-figure-11-1.png)
-
-
-
-
 流程：
 
 ```mermaid
@@ -422,10 +405,6 @@ Application 只和 Cache 交互。Cache Miss 时，由 Cache 自己去 Database 
 
 
 
-![缓存架构示意图](images/06-caching-figure-12-1.png)
-
-
-
 流程：
 
 ```mermaid
@@ -492,7 +471,13 @@ Read-Through 就像：
 
 ### 1. External Cache（Redis）
 
-![缓存架构示意图](images/06-caching-figure-02-1.png)
+```mermaid
+flowchart LR
+    Client["客户端"] --> App["Application Servers"]
+    App -->|查询或回填| Cache[(External Cache：Redis)]
+    App -->|Cache Miss 时读取| DB[(Database)]
+    Cache -->|命中后返回| App
+```
 
 
 
@@ -557,10 +542,6 @@ CDN就是：
 
 ### 3. Client Cache
 
-![缓存架构示意图](images/06-caching-figure-06-1.png)
-
-
-
 就是：
 
 **用户自己家里的冰箱。**
@@ -589,10 +570,6 @@ flowchart LR
 ---
 
 ### 4. In-Process Cache
-
-![缓存架构示意图](images/06-caching-figure-07-1.png)
-
-
 
 这是：
 
@@ -782,7 +759,12 @@ DELETE Redis
 
 ### ② Cache Stampede（缓存雪崩）
 
-![缓存架构示意图](images/06-caching-figure-15-1.png)
+```mermaid
+flowchart LR
+    Clients["很多并发请求"] --> App["Application Server"]
+    App -->|缓存同时过期，全部 Miss| DB[(Database)]
+    DB --> Overload["重复查询堆积<br/>Database Overload"]
+```
 
 
 

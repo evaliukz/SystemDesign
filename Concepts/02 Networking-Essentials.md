@@ -83,7 +83,15 @@ flowchart TD
 
 ### 配图理解
 
-![示意图](images/02-networking-essentials-figure-03-1.png)
+```mermaid
+flowchart BT
+    Physical["1. Physical Layer（物理层）"] --> DataLink["2. Data Link Layer（数据链路层）"]
+    DataLink --> Network["3. Network Layer（网络层）"]
+    Network --> Transport["4. Transport Layer（传输层）"]
+    Transport --> Session["5. Session Layer（会话层）"]
+    Session --> Presentation["6. Presentation Layer（表示层）"]
+    Presentation --> Application["7. Application Layer（应用层）"]
+```
 
 ## 2. 输入网址后，发生了什么？（What happens when you type a URL?）
 
@@ -113,7 +121,17 @@ sequenceDiagram
 
 ### 配图理解
 
-![示意图](images/02-networking-essentials-figure-05-6.png)
+如果连接结束且不再复用，TCP 通常通过 FIN/ACK 完成关闭：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant S as 服务器
+    C->>S: FIN：客户端不再发送数据
+    S-->>C: ACK：确认收到
+    S->>C: FIN：服务器也准备关闭
+    C-->>S: ACK：确认收到
+```
 
 ## 3. DNS、IP、端口是什么？（Domain Name, IP Address, Port）
 
@@ -224,9 +242,18 @@ GraphQL 不保证永远只用一个请求，也不会自动保证查询很快。
 
 ### 配图理解
 
-![示意图](images/02-networking-essentials-figure-21-1.png)
-
-![示意图](images/02-networking-essentials-figure-22-1.png)
+```mermaid
+flowchart LR
+    subgraph REST["REST：按资源调用接口"]
+        RClient["页面"] -->|GET /profile/7| RServer["REST 服务"]
+        RClient -->|GET /status/7| RServer
+        RClient -->|GET /group/1| RServer
+        RClient -->|GET /group/2| RServer
+    end
+    subgraph GraphQL["GraphQL：描述需要的字段"]
+        GClient["页面"] -->|查询 name、status、groups| GServer["GraphQL 服务"]
+    end
+```
 
 ## 7. gRPC：服务之间的高效通信（Service-to-Service Communication）
 
@@ -247,7 +274,14 @@ sequenceDiagram
 
 ### 配图理解
 
-![示意图](images/02-networking-essentials-figure-27-1.png)
+```mermaid
+flowchart LR
+    Client["调用方"] <--> Web["Web Server"]
+    Client <--> API["API Server"]
+    Web <--> Compute["High-performance Computation Server"]
+    API <--> Internal["Internal APIs"]
+    Compute <--> Internal
+```
 
 ## 8. 服务器怎么把消息推给客户端？（Real-Time Communication）
 
@@ -311,8 +345,10 @@ flowchart LR
     A[用户 A] <-->|尝试直接传输音视频| B[用户 B]
     A --> S[信令服务：交换连接信息]
     B --> S
-    A -.直连不通时经 TURN 中转.-> T[TURN 中继]
-    T -.-> B
+    A --> STUN[STUN：发现公网映射地址]
+    B --> STUN
+    A -.直连失败时.-> T[TURN 中继]
+    T -.转发媒体或数据.-> B
 ```
 
 WebRTC 常见于视频会议。不要简单说“视频一定点对点”或“一定只用 UDP”：实际连接方式取决于网络和实现。
@@ -323,11 +359,6 @@ WebRTC 常见于视频会议。不要简单说“视频一定点对点”或“�
 - SSE：像听广播，主要由电台向你播报。
 - WebSocket：像打电话，双方都可以说话。
 - WebRTC：像实时音视频通话，尽量让两端直接连，连不上时可以中转。
-
-
-### 配图理解
-
-![示意图](images/02-networking-essentials-figure-35-1.png)
 
 ## 9. CDN 和负载均衡器（Content Delivery Network and Load Balancer）
 
@@ -357,21 +388,38 @@ WebSocket 是应用层协议，也可以经由能处理相应连接的负载均�
 
 ### 配图理解
 
-![示意图](images/02-networking-essentials-figure-37-1.png)
-
-![示意图](images/02-networking-essentials-figure-38-1.png)
+```mermaid
+flowchart LR
+    Small1["一台小服务器"] -->|Vertical scaling：Scale up| Big["一台更大的服务器"]
+    Small2["一台服务器"] -->|Horizontal scaling：Scale out| S1["Server 1"]
+    Small2 -->|增加副本| S2["Server 2"]
+    Small2 -->|增加副本| S3["Server 3"]
+```
 
 ![示意图](images/02-networking-essentials-figure-41-1.png)
 
-![示意图](images/02-networking-essentials-figure-42-1.png)
-
-![示意图](images/02-networking-essentials-figure-44-1.png)
-
-![示意图](images/02-networking-essentials-figure-44-4.png)
-
-![示意图](images/02-networking-essentials-figure-46-1.png)
-
-![示意图](images/02-networking-essentials-figure-46-4.png)
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant LB as L4 Load Balancer
+    participant S as Backend Server
+    Note over C,S: TCP three-way handshake；负载均衡器转发报文
+    C->>LB: SYN
+    LB->>S: SYN
+    S-->>LB: SYN-ACK
+    LB-->>C: SYN-ACK
+    C->>LB: ACK
+    LB->>S: ACK
+    Note over C,S: TCP connection close
+    C->>LB: FIN
+    LB->>S: FIN
+    S-->>LB: ACK
+    LB-->>C: ACK
+    S->>LB: FIN
+    LB->>C: FIN
+    C-->>LB: ACK
+    LB-->>S: ACK
+```
 
 ## 10. 多地区部署（Regionalization）
 
