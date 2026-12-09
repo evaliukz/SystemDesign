@@ -1,3 +1,6 @@
+# API Design：从零理解到 Senior SDE 面试
+
+学习路线：先理解接口，再理解失败、状态、安全与性能。正文保留你的学习笔记，新增的深入讲解标为「工程拓展」。所有业务数字均为教学示例。
 
 # 一、 以后看到任何系统设计题，先想：
 
@@ -54,17 +57,35 @@ API就是：
 
 可以把 API 想成餐厅点餐窗口的菜单和点单规则：顾客按规则提交“我要两份套餐”，后厨才知道要做什么；调用方不需要知道服务器内部怎么处理。
 
+## API 选型地图
+
+![API 选型流程图](images/03-api-design-api-protocol-flowchart.png)
+
+这张图先问调用者是谁：内部服务可考虑 RPC；外部客户端如果需要灵活取字段，可考虑 GraphQL，否则 REST 是常见起点。图中跨页的分支在 PDF 打印时被截断，下面用完整逻辑补充：
+
+```mermaid
+flowchart TD
+ A[谁调用 API] --> B[外部客户端]
+ A --> C[内部服务]
+ B --> D{是否需要灵活选择字段}
+ D -->|是| E[GraphQL]
+ D -->|否| F[REST]
+ C --> G[gRPC 或 HTTP API]
+```
+
+如果需求是实时推送，还要单独考虑 SSE 或 WebSocket；这不是 REST 与 GraphQL 的二选一。
+
 # 三、REST API（最常用）
 
 面试：
 
-90%情况下默认用REST。
+多数普通资源型 API 面试可以先考虑 REST。
 
 你可以直接说：
 
 I'll use REST APIs.
 
-一般不会错。
+但仍需要结合需求解释选择。
 
 REST思想
 
@@ -142,7 +163,7 @@ POST /orders
 
 所以：
 
-POST不是idempotent。
+POST 在 HTTP 方法语义上不保证幂等。
 
 例如客户端下单后没收到响应而重试，服务器可能创建两笔订单。支付、预约等不能重复执行的场景，常用幂等键（Idempotency Key）让同一次逻辑请求的重试复用结果；它是实现层面的保护，不会让 POST 在协议定义上自动变成幂等。
 
@@ -222,6 +243,33 @@ DELETE
 幂等关注的是“重复执行后的最终效果”，不保证每次响应内容相同。比如删除一个已删除的订单，第二次可能返回 404，但资源最终仍是已删除状态。GET 通常也应是安全的（safe），即读取数据而不改变业务状态。
 
 
+## 工程拓展：幂等键不是一把万能锁
+
+想象你在售票窗口交了钱，工作人员已经出票，但广播坏了，你没听见确认。你再次排队时，应该出示原来的业务流水号，而不是重新买票。
+
+```http
+POST /events/123/bookings
+Idempotency-Key: booking-abc
+Content-Type: application/json
+
+{"seatId":"A12"}
+```
+
+第一次请求创建 booking 999，响应丢失。第二次带同一个 key，服务端返回 booking 999，而不是创建 1000。真正困难的是两次请求同时到达：如果两个服务都先查 key、发现不存在，再分别写订单，就仍然会重复。
+
+解决：数据库对 `(tenant_id, user_id, operation, key)` 建唯一约束，原子地认领操作；记录请求摘要、状态和结果。同 key 不同请求内容应拒绝。订单和幂等记录尽可能在同一个事务中提交。若支付在外部服务，需把稳定的支付幂等键传下去，并通过状态查询或对账处理未知结果；本地事务不能覆盖外部支付。
+
+| 情况 | 行为 |
+|---|---|
+| 新 key | 原子认领并执行 |
+| 相同 key，处理中 | 返回处理中状态或等待已有操作 |
+| 相同 key，已完成 | 返回原结果 |
+| 相同 key，不同 payload | 拒绝冲突 |
+
+幂等也不等于库存并发控制：两个人用不同 key 买同一张票，仍需要库存事务、条件更新或唯一约束。
+
+> I would make retries safe with an idempotency key and enforce seat uniqueness separately.
+
 # 五、Path Parameter 和 Query Parameter
 
 这是很多人容易混。
@@ -264,11 +312,11 @@ GET /events
 
 Path：
 
-必须。
+指定资源或资源层级；已定义的路径参数通常必填。
 
 Query：
 
-过滤条件。
+常用于过滤、排序、分页和选项，也可能是必填参数。
 
 一个经典例子：
 
@@ -422,6 +470,22 @@ LIMIT 3;
 无状态的意思是服务器不需要记住“这个客户端上一次停在哪里”，不是说请求完全没有状态信息：客户端仍需保存并带回 Cursor。生产环境中 Cursor 也可以是不透明或签名过的字符串，避免客户端随意构造无效位置。
 
 
+## 工程拓展：游标为什么需要复合排序键？
+
+假设帖子按时间倒序，三条帖子恰好都在 10:00:00 创建。如果 cursor 只记录时间，下一页用 `created_at < cursor_time`，同一秒剩下的帖子就被跳过了。解决办法是用 `(created_at, id)` 作为稳定的排序位置。
+
+```sql
+SELECT * FROM posts
+WHERE tenant_id = :tenant
+  AND (created_at, id) < (:last_time, :last_id)
+ORDER BY created_at DESC, id DESC
+LIMIT 21;
+```
+
+如果每页要 20 条，查 21 条即可判断是否还有下一页。索引可考虑 `(tenant_id, created_at DESC, id DESC)`。Cursor 可以编码最后一条记录的时间、ID、筛选条件摘要和版本，再签名防篡改。它不是数据库连接，也不是服务器内存中的指针。删除旧记录后仍可按排序位置继续。排序字段若会变化，仍可能出现漏项或重复；严格快照需要额外设计。
+
+Offset 像从队伍头数到第 100 万个人；Keyset 像拿着上次的编号直接查目录。前者支持直接跳页，后者通常更适合无限滚动。限制 `limit`，避免客户端一次取百万条。
+
 # 九、JWT（系统设计高频）
 
 JWT = JSON Web Token。
@@ -486,14 +550,14 @@ Payload是真正的信息。
 {
   "userId": 123,
   "role": "customer",
-  "exp": 2027
+  "exp": 1893456000
 }
 
 这表示：
 
 用户ID：123
 角色：customer
-过期时间：2027
+过期时间：Unix 时间戳（以秒为单位）
 
 这个payload会被编码进JWT里。
 
@@ -625,7 +689,7 @@ JWT让服务器不需要每次查数据库来确认“用户是谁、是否登�
 
 服务器不需要保存session。
 
-只要有secret key，就能验证JWT。
+持有可信验证密钥并检查必要 claims，就能验证 JWT；非对称签名通常使用公钥验签。
 
 这对分布式系统很好。
 
@@ -740,13 +804,23 @@ JWT是登录后服务器发的一个带签名的token，里面有userId、role�
 | 服务器通常不保存状态 | 服务器通常不保存状态 |
 
 
+## 工程拓展：JWT 的安全边界
+
+认证（Authentication）像门卫检查你是谁；授权（Authorization）像老师检查你能不能进入某个教室。合法 JWT 只能证明可信签发者给出了这些声明，不能证明你有权访问任何订单。
+
+例如 Alice 持有合法 token，请求 `GET /orders/888`，但订单属于 Bob。服务端必须检查订单 owner 或租户权限，不能相信 URL 或 body 里传来的 userId。这是常见的对象级授权漏洞（BOLA）。
+
+验签时检查可信 issuer、目标 audience、过期时间、允许的算法及必要声明。HS256 使用共享秘密；RS256 等非对称方案由认证服务用私钥签发，业务服务用公钥验签，避免每个业务服务都持有签发能力。密钥轮换时可使用可信 JWKS 和 key ID。Bearer token 被盗后可能被冒用，因此需要 HTTPS、避免日志记录 token、合理存储与短有效期。Refresh Token 也需要安全保存、轮换及撤销策略。
+
+**记住：签名不是加密；验签不是授权；无状态不是没有数据库。**
+
 # 十、什么是 API Key？
 
 API Key 是系统设计里面一个特别容易和 JWT 混淆的概念。其实你可以这样记：
 
-JWT 是给人（User）用的身份证。
+JWT 常用来携带用户身份声明，也可以代表服务身份。
 
-API Key 是给程序（Application）用的工作证。
+API Key 常用来识别应用或项目，像程序的工作证。
 
 我用大白话给你讲。
 
@@ -822,12 +896,12 @@ sequenceDiagram
 ```sql
 SELECT *
 FROM ApiKeys
-WHERE api_key = 'sk_live_abc123';
+WHERE key_digest = :digest;
 ```
 
 ### API Key一般存什么？
 
-数据库通常保存 `id`、`api_key`、`client_name`、`permissions`、`rate_limit`、`created_at` 和 `expired_at`。
+数据库通常保存 `id`、`key_digest`（密钥摘要）、`client_name`、`permissions`、`rate_limit`、`created_at` 和 `expired_at`。
 
 例如：
 
@@ -891,7 +965,7 @@ Payment Service：
 
 这是Booking Service。
 
-不是黑客。
+持有有效凭证，但凭证也可能被盗，所以仍需检查权限。
 
 两个服务都是自己家的。
 
@@ -941,6 +1015,12 @@ JWT 通常包含 `userId`、`role`、`exp` 等 claims，服务器验签即可读
 | JWT（JSON Web Token） | 用户身份和声明 | 验证签名、有效期及必要声明 | Payload 可读；撤销需要额外机制 |
 | API Key | 应用、项目或调用方 | 查数据库/缓存中的密钥记录、权限和额度 | 应视为秘密，设置权限范围、限流、轮换和过期策略 |
 
+
+## 工程拓展：API Key 的生命周期
+
+把 Key 想成仓库外包公司的门卡。每个合作伙伴有独立门卡，门卡只允许进入指定仓库。丢失时撤销旧卡，换新卡，而不是给所有合作伙伴同一张万能卡。
+
+生产环境可保存 key ID 与高熵秘密的摘要，发放时只展示一次完整秘密；验证时按 ID 找记录并比较摘要。设置 scope、过期、额度、轮换和审计。不要把长期秘密放进公开前端代码、URL 或日志。公开客户端的标识型 key 不应被当成真正的秘密凭证。内部服务也可以使用短期 workload identity、OAuth client credentials 或 mTLS，而非长期共享 key。
 
 # 十一、什么时候用GraphQL？
 
@@ -1047,7 +1127,7 @@ JOIN Venue
 ON Event.venue_id = Venue.venue_id;
 ```
 
-为什么 REST 通常不会有这个问题？
+为什么固定 REST 接口更容易提前规划查询？REST 的 ORM 实现也可能出现 N+1。
 
 REST API 通常由后端工程师提前设计。
 
@@ -1117,7 +1197,23 @@ agents {
 }
 ```
 
-# 十一、什么时候用gRPC？
+## 工程拓展：DataLoader 到底怎么把 101 次查询变成 2 次？
+
+想象 100 个学生都需要查自己的班主任。每人单独跑办公室一次很浪费；班长先收集班级编号，去办公室一次拿回所有班主任名单，再发给对应学生。
+
+```python
+# 教学伪代码：一个请求范围内的批量加载器
+async def batch_load_venues(ids):
+    rows = await db.fetch_venues(ids)
+    by_id = {row.id: row for row in rows}
+    return [by_id.get(i) for i in ids]
+```
+
+DataLoader 收集同一批 resolver 的 ID，去重、批量读取，并按原顺序返回结果。100 个 event 即使只有 3 个不同 venue，也只需查询这 3 个 ID。通常 loader 应限制在单次请求或正确的授权上下文内，不能把不同租户的结果混在一起。多层嵌套可能需要多轮 batching，并不保证所有查询永远只需两次。
+
+客户端还可能请求 `events → venue → events → venue`，让查询规模爆炸。限制深度、字段成本、分页大小、超时和总查询预算。每个 resolver 都要遵守权限约束。REST 也可以有 N+1；GraphQL 的灵活性只是让这个问题更容易出现。
+
+# 十一（续）、什么时候用 gRPC？
 
 内部服务之间可以用 gRPC 调用：
 
@@ -1158,6 +1254,29 @@ gRPC
 | GraphQL | 客户端需要灵活选择字段或组合关系 | 减少多余字段请求；需防范复杂查询和 N+1 |
 | gRPC | 内部服务间高性能、类型明确的通信 | 使用 Protocol Buffers 等契约；浏览器/普通 HTTP 调试体验与 REST 不同 |
 
+## 工程拓展：gRPC 的契约和四种通信模式
+
+Protobuf 像双方约定好的表格：字段 1 永远代表订单号，字段 2 代表金额。双方由同一份契约生成代码，不需要猜 JSON 中字段类型。
+
+```proto
+syntax = "proto3";
+service BookingService {
+  rpc GetBooking(GetBookingRequest) returns (Booking);
+  rpc WatchBooking(GetBookingRequest) returns (stream Booking);
+}
+message GetBookingRequest { string booking_id = 1; }
+message Booking { string id = 1; string status = 2; }
+```
+
+| 模式 | 例子 |
+|---|---|
+| Unary | 查询一次订单，返回一次结果 |
+| Server streaming | 发送一次 prompt，持续收到 token |
+| Client streaming | 分批上传数据，最后返回汇总 |
+| Bidirectional streaming | 双方持续发送事件 |
+
+远程调用不像本地函数：可能超时、部分成功或返回未知结果。设置 deadline，传播取消，只重试适合重试的操作。Protobuf 演进时不要重用已删除字段编号。gRPC 通常使用 HTTP/2 和紧凑编码，但不保证任何场景都比 REST 快。
+
 # 十二、真正系统设计面试API部分怎么答？
 
 例如：
@@ -1191,3 +1310,108 @@ Microservice
 因为真正的大头在那里。
 
 API 面试速记：先列核心资源和几个关键端点，再说明方法语义、分页、身份验证和错误响应；最后按客户端需求选择 REST、GraphQL 或 gRPC。细节以题目为准，不需要把 API 部分讲成整场设计的全部。
+
+# 十三、工程拓展：生产 API 的其他重点
+
+## 1. Filtering、Sorting 与查询成本
+
+买票时用户可能只看 Seattle 的音乐活动，按日期升序排列：
+
+```http
+GET /events?city=Seattle&type=music&sort=start_time&limit=20
+```
+
+过滤是决定哪些记录符合要求，排序是决定先看哪条，分页是决定这次拿多少。服务端需要校验城市、类型、排序字段和 limit，使用参数化 SQL，避免把用户字符串直接拼入 SQL。常见查询可以建立匹配的复合索引；不应为了支持任意组合就无限增加索引，因为每个索引也增加写入成本。
+
+## 2. 错误响应：让程序知道下一步怎么做
+
+售票失败可能是没登录、没权限、票卖完了或服务器暂时不可用。不能都返回 200 加一句“失败”。
+
+| 状态码 | 例子 | 客户端动作 |
+|---|---|---|
+| 400 | 数量为负数 | 修正输入 |
+| 401 | Token 失效 | 重新认证或刷新 |
+| 403 | 访问别人的订单 | 停止操作 |
+| 404 | 资源不存在 | 提示找不到 |
+| 409 | 座位已经售出 | 重新选座 |
+| 429 | 请求太频繁 | 按 Retry-After 等待（若提供） |
+| 503 | 服务暂时不可用 | 有限退避重试，确保操作安全 |
+
+```json
+{"error":{"code":"SEAT_UNAVAILABLE","message":"Please choose another seat","requestId":"req-123"}}
+```
+
+code 给程序判断，message 给人阅读，requestId 帮工程师查日志。不要返回数据库堆栈、秘密或其他用户资料。
+
+## 3. Versioning：旧手机不升级怎么办？
+
+假设 v1 返回 `price: 20`，旧客户端认为单位是美元。新版本直接改成 `price: 2000`（美分），旧客户端就显示 $2000。这是 breaking change。可以保留 `/v1/events`，新接口 `/v2/events` 明确金额单位。新增可选字段通常更容易兼容，但仍需检查客户端是否严格解析。版本也可以放 header；路径版本更直观。逐步迁移、监控旧版本流量、公布弃用计划。
+
+## 4. RBAC 与租户隔离
+
+RBAC（Role-Based Access Control）是把权限分给角色，再把角色分给用户。学校里学生能看自己的成绩，老师能改自己班的成绩，管理员能管理账号。角色不等于无限权限：老师也不能修改别的学校的成绩。
+
+```text
+User → Role → Permissions
+                  + Resource ownership / tenant boundary
+```
+
+每次读取或修改都检查当前主体是否有权操作该对象。数据库查询可同时带 `tenant_id` 和资源 ID，缓存 key 也必须隔离租户。API Gateway 验证身份后，业务服务仍负责资源级授权。默认拒绝，明确开放公共接口。
+
+## 5. Rate Limiting：为什么不能只检查登录？
+
+一个合法用户也可能每秒请求一万次。像餐厅限制每个人一次最多订十份，防止一个人把所有资源占完。按 user、API key、IP 或 endpoint 限制；IP 可能被多人共享，所以不能只靠 IP。
+
+Token Bucket 例子：桶容量 10，每秒补 2 个 token，每次请求花 1 个。用户可瞬间发 10 次，随后长期平均约 2 次/秒。没 token 返回 429。多台 Gateway 可用共享 Redis 原子更新计数，或分配本地额度；前者有网络成本，后者可能允许短时超额。限流不等于并发限制：一个请求占 GPU 30 秒，即使每秒只来一个，也可能堆积很多工作。
+
+## 6. 九个 API 设计习惯
+
+资源化命名、统一字段和响应格式、遵守 HTTP 语义、无状态请求、安全重试、分页与上限、默认安全、兼容演进、可操作错误。面试不需要背九条，要在设计中展示它们。
+
+# 十四、完整练习：设计 Ticketmaster API
+
+用户先浏览活动，再查看座位，提交预订，最后查询结果。可以用以下接口串起整个过程：
+
+| Endpoint | 关键考虑 |
+|---|---|
+| GET /events?city=Seattle&limit=20 | 分页、过滤、缓存 |
+| GET /events/123 | 活动详情 |
+| GET /events/123/seats | 座位状态可能变化 |
+| POST /events/123/bookings | JWT、幂等键、库存并发控制 |
+| GET /bookings/999 | 验证所有权 |
+| POST /bookings/999/cancellations | 取消业务记录、重复取消安全 |
+
+```mermaid
+sequenceDiagram
+ participant C as App
+ participant G as Gateway
+ participant B as Booking Service
+ participant D as DB
+ C->>G: POST booking + JWT + Idempotency-Key
+ G->>G: 验证凭证和限流
+ G->>B: 转发请求
+ B->>D: 原子认领 key 并预留座位
+ D-->>B: Booking 999
+ B-->>C: 201 Created 或 202 Accepted
+```
+
+如果付款需要异步完成，可以返回 202 和 booking ID，客户端之后查询状态。座位是否真的属于用户，要以库存事务结果为准，不能以缓存中的可用状态为准。
+
+# 十五、面试自测与速记
+
+| 追问 | 应该想到什么 |
+|---|---|
+| POST 超时能重试吗？ | 同一业务 key、原子去重、外部副作用对账 |
+| 两人抢同一座位？ | 幂等键不够，需要库存并发控制 |
+| Cursor 放在哪里？ | 客户端保存，服务端解析并校验 |
+| JWT 能否被用户修改？ | 可以改字节，但合法签名验证会失败 |
+| JWT 有效就能读任何订单？ | 不行，必须资源级授权 |
+| GraphQL 查询 100 个 venue？ | N+1，批量读取，限制查询成本 |
+| gRPC 调用超时？ | 不知道是否已执行，deadline 与安全重试 |
+| 旧客户端不升级？ | 兼容演进或版本化 |
+
+英文面试模板：
+
+> I would start with resource-oriented REST APIs. Collection endpoints support cursor-based pagination and bounded page sizes. I would authenticate callers and enforce resource-level authorization. Booking requests carry an idempotency key so retries do not create duplicate bookings. Inventory concurrency is handled separately. Errors use consistent status codes and machine-readable error codes.
+
+**最终心法：API 是契约；Method 表达动作，Path 定位资源，Query 控制查询，Body 携带数据，Header 携带凭证和控制信息。分页控制规模，幂等保护重试，授权保护数据，限流保护系统。**

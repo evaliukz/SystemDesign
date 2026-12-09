@@ -80,6 +80,11 @@ flowchart TD
 
 真实网络还包含链路层等其他层；上表是为了先抓住系统设计中常用的部分。
 
+
+### 配图理解
+
+![示意图](images/02-networking-essentials-figure-03-1.png)
+
 ## 2. 输入网址后，发生了什么？（What happens when you type a URL?）
 
 比如你打开 `https://shop.example.com/products/7`：
@@ -104,6 +109,11 @@ sequenceDiagram
 **注意：** TCP 的连接建立和 TLS 握手不是每个 HTTP 请求都必定重新来一次。浏览器可以复用已经建立的连接。
 
 面试问“输入网址之后发生什么”，按 **DNS → 连接 → HTTP 请求 → 服务处理 → HTTP 响应** 讲，再补充缓存、TLS、负载均衡等，就很清楚。
+
+
+### 配图理解
+
+![示意图](images/02-networking-essentials-figure-05-6.png)
 
 ## 3. DNS、IP、端口是什么？（Domain Name, IP Address, Port）
 
@@ -211,6 +221,13 @@ GraphQL 不保证永远只用一个请求，也不会自动保证查询很快。
 
 面试默认可以从 REST 讲起；只有当“客户端灵活取数”确实解决问题时，再说明为什么考虑 GraphQL。
 
+
+### 配图理解
+
+![示意图](images/02-networking-essentials-figure-21-1.png)
+
+![示意图](images/02-networking-essentials-figure-22-1.png)
+
 ## 7. gRPC：服务之间的高效通信（Service-to-Service Communication）
 
 gRPC 常用于后端服务互相调用。它通常使用 Protocol Buffers（一种紧凑的数据格式），并常搭配 HTTP/2。
@@ -226,6 +243,11 @@ sequenceDiagram
 ```
 
 面试时可以说：**浏览器面向用户的普通 API 常见 REST；后端服务之间需要明确接口、高效调用或流式通信时，可以考虑 gRPC。** 这是常见起点，不是硬性规定。
+
+
+### 配图理解
+
+![示意图](images/02-networking-essentials-figure-27-1.png)
 
 ## 8. 服务器怎么把消息推给客户端？（Real-Time Communication）
 
@@ -302,6 +324,11 @@ WebRTC 常见于视频会议。不要简单说“视频一定点对点”或“�
 - WebSocket：像打电话，双方都可以说话。
 - WebRTC：像实时音视频通话，尽量让两端直接连，连不上时可以中转。
 
+
+### 配图理解
+
+![示意图](images/02-networking-essentials-figure-35-1.png)
+
 ## 9. CDN 和负载均衡器（Content Delivery Network and Load Balancer）
 
 ### CDN
@@ -326,6 +353,25 @@ flowchart LR
 - **L7 负载均衡**能理解 HTTP 等应用层信息，例如按域名或路径分流。
 
 WebSocket 是应用层协议，也可以经由能处理相应连接的负载均衡器转发；不要把“WebSocket 必须用 L4”当成规则。需要关注连接保持、超时、健康检查和多台服务器间的状态共享。
+
+
+### 配图理解
+
+![示意图](images/02-networking-essentials-figure-37-1.png)
+
+![示意图](images/02-networking-essentials-figure-38-1.png)
+
+![示意图](images/02-networking-essentials-figure-41-1.png)
+
+![示意图](images/02-networking-essentials-figure-42-1.png)
+
+![示意图](images/02-networking-essentials-figure-44-1.png)
+
+![示意图](images/02-networking-essentials-figure-44-4.png)
+
+![示意图](images/02-networking-essentials-figure-46-1.png)
+
+![示意图](images/02-networking-essentials-figure-46-4.png)
 
 ## 10. 多地区部署（Regionalization）
 
@@ -455,3 +501,32 @@ TCP 更强调可靠和有序；UDP 本身不保证送达和顺序、机制更简
 > I would start with **[choice]** because **[reason]**. The main trade-off is **[cost or limitation]**. If **[requirement]** becomes more important, I would consider **[alternative]**.
 
 我会先选 **[方案]**，因为 **[理由]**。主要代价是 **[成本或限制]**。如果 **[某项需求]** 更重要，我会考虑 **[替代方案]**。
+
+
+## 15. 进一步理解 TCP 握手、拥塞控制和 HTTP 版本
+
+TCP 三次握手像打电话确认双方都能听见：客户端 SYN，服务端 SYN-ACK，客户端 ACK。建立连接后用序列号和确认号跟踪字节。接收窗口限制发送方不要把接收方塞满；拥塞控制则根据网络状况调整发送速度。两者不是一回事。
+
+假设传 1、2、3 三段，2 丢了，TCP 会重传缺失字节。即使 3 已经到达，应用也要等 2 才能按序读取。这就是传输层 head-of-line blocking 的直觉。
+
+| HTTP 版本 | 大白话 | 代价 |
+|---|---|---|
+| HTTP/1.1 | 一条连接可复用，常用多连接实现并发 | 同一连接上的请求可能排队 |
+| HTTP/2 | 一条 TCP 连接里多条逻辑 stream 交错传输 | TCP 丢包仍可能阻塞多个 stream |
+| HTTP/3 | 使用 QUIC，多条 stream 可独立可靠传输 | UDP 网络可达性和实现复杂度 |
+
+例如网页同时下载头像、CSS、商品资料。HTTP/2 可以交错发送这些响应，不必等整个头像下载完才发商品资料；HTTP/3 在某条 stream 丢包时，其他 stream 不必因该 stream 的缺失数据而一起等待，但仍共享拥塞控制。
+
+## 16. Load Balancer 的算法和连接状态
+
+Round robin 像老师轮流给三位同学分任务；least connections 像超市选择排队最短的窗口；hash routing 像固定把某个学生分到同一个教室。长连接负载不一定等于连接数：一个 WebSocket 可能一直闲着，另一个每秒发千条消息。
+
+L4 可以按连接信息转发，L7 可以按 HTTP 路径把 /images 和 /orders 分给不同服务。健康检查发现服务器不健康后停止分配新请求，但已经存在的连接仍可能断开。部署时 connection draining 给旧连接时间完成，不能保证所有连接都自然结束。
+
+## 17. 故障预算与重试放大（工程拓展）
+
+假设 A 调 B，B 调 C，每层最多尝试三次，最坏 C 可能收到 9 次请求。若每层都盲目重试，故障会放大。设置端到端 deadline、限制重试预算、只重试暂时性错误，并为写操作设计幂等。
+
+例如用户只愿等 500ms，网关已用 100ms，就不能让下游再等完整 500ms。把剩余 deadline 传下去。Bulkhead 像船的隔水舱：不同下游使用独立线程池或并发额度，避免一个慢服务占满全部资源。
+
+> I would use bounded retries, propagate deadlines, and isolate downstream failures to prevent cascading failures.

@@ -4,6 +4,11 @@
 
 # 1. Consistent Hashing 要解决什么问题？
 
+![架构示意图](images/09-consistent-hashing-figure-02-1.png)
+
+![架构示意图](images/09-consistent-hashing-figure-02-2.png)
+
+
 假设我们正在设计一个类似 Ticketmaster 的票务系统。
 
 最开始只有一台数据库：
@@ -49,7 +54,7 @@ Sharding
 
 > 给定一个 Event ID，系统怎么知道它应该存在哪个数据库？
 
-原文通过票务系统的例子说明：随着数据和流量增长，需要把 Event 数据分散到多个数据库，并决定每个 Event 应该属于哪个数据库。
+随着数据和流量增长，需要把 Event 数据分散到多个数据库，并决定每个 Event 应该属于哪个数据库。
 
 ---
 
@@ -91,7 +96,7 @@ Event 9012 -> DB 2
 
 ## 2.1 Hash Function 在做什么？
 
-<img width="778" height="503" alt="image" src="https://github.com/user-attachments/assets/5f87907c-e996-4ff9-b996-e9b061499215" />
+![架构示意图](images/09-consistent-hashing-figure-04-1.png)
 
 Hash Function 像一个固定的“号码转换器”。
 
@@ -148,7 +153,7 @@ Event 1234 在 DB 1
 
 # 3. Modulo Hashing 最大的问题：N 不能轻易变化
 
-<img width="785" height="435" alt="image" src="https://github.com/user-attachments/assets/94420974-39ef-4816-a708-86fdc36ceee6" />
+![架构示意图](images/09-consistent-hashing-figure-06-1.png)
 
 问题出现在：
 
@@ -260,11 +265,14 @@ DB 2 的数据去 DB 0
 
 几乎所有数据库都在互相搬数据。
 
-原文指出，把数据库数量从 3 改成 4 会改变几乎所有 Event 的映射，造成大规模数据重分布和数据库负载飙升。
+把数据库数量从 3 改成 4 会改变几乎所有 Event 的映射，造成大规模数据重分布和数据库负载飙升。
 
 ---
 
 # 4. 删除节点也有相同问题
+
+![架构示意图](images/09-consistent-hashing-figure-07-1.png)
+
 
 假设有一台数据库挂了。
 
@@ -433,7 +441,7 @@ flowchart LR
 
 # 9. 增加数据库时为什么只移动少量数据？
 
-<img width="785" height="612" alt="image" src="https://github.com/user-attachments/assets/d2f81aeb-accc-432c-95d0-036ba0c433ff" />
+![架构示意图](images/09-consistent-hashing-figure-09-1.png)
 
 现在增加：DB5 at 90
 
@@ -447,7 +455,7 @@ flowchart LR
     Before -->|其余范围不变| DB1["DB1 负责 (90, 99] + 0"]
 ```
 
-原文的例子中，增加位于 90 的 DB5 时，只有 Hash 到 75–90 范围的数据需要移动，其他 Event 的位置保持不变。
+增加位于 90 的 DB5 时，只有 Hash 到 75–90 范围的数据需要移动，其他 Event 的位置保持不变。
 
 ---
 
@@ -482,14 +490,14 @@ Consistent Hashing：新开一家学校，只把它附近的一部分学生转�
 
 DB2 原来负责 `(0, 25]`。它被移除后，这些 Key 沿顺时针寻找下一台节点：
 
-<img width="766" height="566" alt="image" src="https://github.com/user-attachments/assets/b4ae82f2-3ea7-4ad7-8309-8ff78db2f85a" />
+![架构示意图](images/09-consistent-hashing-figure-11-1.png)
 
 ```mermaid
 flowchart LR
     Range["原 DB2 的范围 (0, 25]"] -->|顺时针下一节点| DB3["DB3 @ 50"]
 ```
 
-原文说明，删除 DB2 时，只有原本属于 DB2 的 Event 需要重新映射给下一个顺时针节点，其他数据保持原位。
+删除 DB2 时，只有原本属于 DB2 的 Event 需要重新映射给下一个顺时针节点，其他数据保持原位。
 
 ---
 
@@ -526,7 +534,7 @@ Virtual Node，简称：VNode
 
 核心思想是：不要让一台物理数据库在环上只出现一次，而是让它拥有很多个虚拟位置。
 
-<img width="786" height="533" alt="image" src="https://github.com/user-attachments/assets/b0e02e32-807e-41ea-88d1-959a13450a2c" />
+![架构示意图](images/09-consistent-hashing-figure-13-1.png)
 
 例如物理数据库 DB1 可以对应：
 
@@ -712,7 +720,7 @@ DB2
 
 增加 Virtual Nodes 也不会自动把同一个 Key 的请求拆开。
 
-原文明确区分：Consistent Hashing 和 Virtual Nodes 可以均匀分配 Key，但无法单独解决某个热门 Key 带来的流量倾斜。
+Consistent Hashing 和 Virtual Nodes 可以均匀分配 Key，但无法单独解决某个热门 Key 带来的流量倾斜。
 
 ---
 
@@ -894,7 +902,7 @@ flowchart TD
 
 ## Planned Scaling
 
-原文指出，真实系统通常将 Replication 与 Consistent Hashing 一起使用；临时节点故障时由已有副本接管，而实际数据迁移更多发生在计划扩容或永久替换节点时。
+真实系统通常将 Replication 与 Consistent Hashing 一起使用；临时节点故障时由已有副本接管，而实际数据迁移更多发生在计划扩容或永久替换节点时。
 
 ---
 
@@ -972,7 +980,7 @@ Node C -> Slot 10001–16383
 
 面试中真正重要的是理解：当集群成员变化时，不要让几乎所有 Key 都重新映射。
 
-原文提醒，现实系统可能采用固定 Slot 或其他变体；关键不是一定画经典圆环，而是节点变化时尽量减少数据迁移。
+现实系统可能采用固定 Slot 或其他变体；关键不是一定画经典圆环，而是节点变化时尽量减少数据迁移。
 
 ---
 
@@ -1021,7 +1029,7 @@ Design a distributed message broker
 5. 如何处理 Hot Key。
 6. Consistent Hashing 如何与 Replication 配合。
 
-原文也建议，普通系统设计中通常只需说明底层系统负责分片与重平衡；在数据库、缓存或消息代理等基础设施面试中才需要深入解释算法。
+普通系统设计中通常只需说明底层系统负责分片与重平衡；在数据库、缓存或消息代理等基础设施面试中才需要深入解释算法。
 
 ---
 
@@ -1612,3 +1620,234 @@ Integer
 > We first encode the string into UTF-8 bytes because hash functions operate on binary data rather than Python strings. MD5 then generates a deterministic 128-bit hash. Calling `hexdigest()` converts that binary hash into a human-readable hexadecimal string. In consistent hashing, we usually convert the hex string into an integer so it can be placed on the hash ring and efficiently compared or searched.
 
 **中文解释：** 先把字符串编码成 UTF-8 字节（Bytes），因为 Hash Function 处理的是二进制数据，而不是 Python 字符串对象。MD5 会确定性地生成 128-bit Hash；调用 `hexdigest()` 后，可把它表示成人类较容易阅读的十六进制字符串（Hex String）。在 Consistent Hashing 中，通常还会把这个十六进制字符串转成整数，方便将它放到 Hash Ring 上排序、比较和查找。
+
+
+---
+
+# 第二部分：Redis Cluster 固定哈希槽
+
+# 面试题：为什么 Redis Cluster（Fixed Hash Slots，固定哈希槽）在 Rebalancing（重新分片）时，比 Consistent Hashing（一致性哈希）需要更多 Coordination（协调）？
+
+## 30 秒回答
+
+Redis Cluster 把 Key Space（键空间）分成固定数量的 Hash Slots（哈希槽）。整个集群需要知道每个 Slot 当前归哪台 Node（节点）负责。扩容、缩容或节点故障时，集群既要搬迁数据，也要更新 Slot Ownership（槽所有权）并让相关节点和 Client（客户端）拿到新的路由信息，所以需要更多协调。
+
+Consistent Hashing 则通过 Hash Ring（一致性哈希环）计算 Key 应该落在哪个节点，不需要维护一张逐个列出 Slot 归属的全局表。增删节点时，通常只影响环上的一部分 Key，因此需要同步的映射信息较少。
+
+简单记：Redis Cluster 是“固定槽位，再记录每个槽由谁负责”；Consistent Hashing 是“根据哈希环计算节点”。
+
+---
+
+## Redis Cluster：Fixed Hash Slots（固定哈希槽）
+
+Redis Cluster 把整个 Key Space 固定分成：
+
+```text
+16384 个 Hash Slots
+```
+
+每个 Key 会通过 CRC16 算法得到一个槽编号：
+
+```python
+slot = CRC16(key) % 16384
+```
+
+例如：
+
+```mermaid
+flowchart LR
+    Key["user:123"] --> CRC["CRC16(key)"]
+    CRC --> Slot["Slot 1000"]
+    Slot --> Owner["查 Slot Mapping"]
+    Owner --> Node["Node A"]
+```
+
+Cluster（集群）需要维护 Slot 到 Node 的映射，例如：
+
+```text
+Slot 0-5000       -> Node A
+Slot 5001-9000    -> Node B
+Slot 9001-16383   -> Node C
+```
+
+这些范围只是示意，实际槽位分配不一定连续或均匀。
+
+---
+
+## Rebalancing（重新平衡）时会发生什么？
+
+假设加入新节点 `Node D`。加入前的示意分配是：
+
+```text
+A : 0-5000
+B : 5001-9000
+C : 9001-16383
+```
+
+扩容后，槽位可能重新分配为：
+
+```text
+A : 0-4000
+B : 4001-8000
+C : 8001-12000
+D : 12001-16383
+```
+
+槽位重新分配时，需要协调所有权、数据和路由状态：
+
+```mermaid
+flowchart TD
+    Change["Rebalancing"] --> Ownership["更新 Slot Ownership"]
+    Ownership --> Migration["迁移槽中的 Keys 和 Values"]
+    Migration --> Routing["向 Cluster 节点和 Clients 发布新的 Slot Mapping"]
+```
+
+示意范围只是为了说明过程，不代表 Redis Cluster 一定按这种方式分配槽。
+
+---
+
+## 为什么 Redis Cluster 需要更多 Coordination？
+
+### 1. 必须维护全局 Slot Mapping（槽位映射）
+
+集群需要对下面这个问题有一致的答案：
+
+```text
+Slot 5000 现在属于哪台机器？
+```
+
+也就是说，`Slot → Node` 的映射是需要维护和同步的元数据（Metadata）。槽位所有权发生变化后，相关节点必须逐步获知新状态。
+
+### 2. 槽位迁移需要协调状态变化
+
+迁移期间还要正确处理对这些 Key 的读写请求，避免请求按旧路由访问或数据状态不一致。因此，不只是移动数据，也要协调路由和迁移状态。
+
+### 3. Client（客户端）也要更新路由
+
+Client 通常会缓存 `Slot → Node` 的路由表（Slot Cache）。如果 Client 仍然把请求发到旧节点，Redis 可能返回：
+
+```text
+MOVED
+```
+
+表示这个槽已经由别的节点负责，Client 应更新路由后重试。
+
+迁移过程中也可能返回：
+
+```text
+ASK
+```
+
+表示这次请求需要临时转到目标节点处理；它和永久更新槽位路由的 `MOVED` 含义不同。Client 必须按响应处理请求，并在需要时刷新自己的 Slot Cache。
+
+```mermaid
+flowchart TD
+    Request["Client request during / after migration"] --> Response{"Redis response"}
+    Response -->|ASK: temporary redirect| Target["Send this request to target node"]
+    Response -->|MOVED: ownership changed| Refresh["Refresh Slot Cache and retry"]
+```
+
+因此，协调不只发生在 Redis Server（服务器）之间，也涉及 Client 与 Server。
+
+---
+
+## 为什么 Consistent Hashing 通常需要较少协调？
+
+Consistent Hashing 不用逐个维护固定槽位的全局表，而是维护一组节点在 Hash Ring（哈希环）上的位置。给定 Key 后，Client 或路由层可以：
+
+```mermaid
+flowchart TD
+    Key["Key"] --> Hash["计算 hash(key)"]
+    Hash --> Ring["在 Hash Ring 上定位"]
+    Ring --> Node["选择顺时针方向的第一个节点"]
+```
+
+如果环上的节点位置按顺序保存，路由层可以用 Binary Search（二分查找）快速定位顺时针方向的第一个节点。
+
+例如，原来有 `DB1`、`DB2`、`DB3`，加入 `DB4` 后，环上的节点集合发生变化。通常只需要重新映射受影响区间中的一部分 Key，而不是同步一张包含所有固定槽位归属的表。
+
+所以，Consistent Hashing 的路由元数据可以更少，重新平衡时通常也只涉及环上的局部范围。不过，“协调较少”不代表完全不需要协调：各个参与者仍需使用一致的 Hash Ring 和节点视图，数据迁移及客户端路由更新也仍要处理。
+
+---
+
+## 两种方式对比
+
+| Fixed Hash Slots（Redis Cluster） | Consistent Hashing（一致性哈希） |
+|---|---|
+| 维护 `Slot → Node` 映射 | 维护节点在 Hash Ring 上的位置 |
+| 需要同步槽位归属等全局元数据 | 不需要逐个维护固定槽位的全局表 |
+| Rebalancing 时要更新 Slot Ownership 并迁移对应数据 | 增删节点通常只影响 Hash Ring 上的一部分 Key |
+| Client 通常缓存 Slot Mapping | Client 或路由层可根据 Hash Ring 用 Binary Search（二分查找）计算节点 |
+| Client 需要处理 `MOVED`、`ASK` 等重定向 | 通常根据 Ring 重新计算路由；具体行为取决于客户端实现 |
+| 槽位与迁移状态需要协调 | 一般需要同步的映射元数据较少，但仍需一致的 Ring 视图和数据迁移 |
+
+---
+
+## 面试回答示例
+
+> Redis Cluster uses fixed hash slots, so the cluster must maintain an explicit mapping from each slot to its owner. During rebalancing, it has to coordinate slot ownership changes, migrate the corresponding keys, and update clients' routing information. In contrast, consistent hashing derives key placement from a hash ring. Adding or removing a node usually affects only part of the ring, so it requires less global mapping metadata to synchronize. It still needs a consistent view of the ring and coordination for data migration.
+
+中文理解：
+
+> Redis Cluster 使用固定的哈希槽，因此集群需要明确记录每个槽由哪个节点负责。重新平衡时，要协调槽位所有权变化、迁移对应的 Key，并更新客户端路由。Consistent Hashing 根据哈希环计算 Key 的位置；增删节点通常只影响环上的一部分 Key，因此需要同步的全局映射元数据较少。不过，它仍需要各方看到一致的哈希环，也仍需协调数据迁移。
+
+---
+
+## 一句话总结
+
+> **Fixed Hash Slots 需要更多协调，是因为 Rebalancing 时必须维护并同步全局的 `Slot → Node` 映射，还要迁移数据、更新客户端路由。Consistent Hashing 根据 Hash Ring 计算 Key 的归属，增删节点通常只影响一部分 Key，所以需要同步的全局映射元数据较少。**
+
+# 工程拓展：把哈希环真正算一遍
+
+## ⭐ 为什么取模扩容搬 75%，而理想哈希环只搬 25%？
+
+假设哈希值均匀落在 0–11。三台机器扩到四台：
+
+| hash | %3 | %4 | 搬家？ |
+|---:|---:|---:|---|
+| 0 | 0 | 0 | 否 |
+| 1 | 1 | 1 | 否 |
+| 2 | 2 | 2 | 否 |
+| 3 | 0 | 3 | 是 |
+| 4 | 1 | 0 | 是 |
+| 5 | 2 | 1 | 是 |
+| 6 | 0 | 2 | 是 |
+| 7 | 1 | 3 | 是 |
+| 8 | 2 | 0 | 是 |
+| 9 | 0 | 1 | 是 |
+| 10 | 1 | 2 | 是 |
+| 11 | 2 | 3 | 是 |
+
+9/12 改变归属。对于均匀哈希，N 到 N+1 的直接取模约有 N/(N+1) 改变；理想均匀哈希环新增节点平均接管约 1/(N+1)。注意实际环区间大小不一定均匀，数据字节数和访问量也不一定均匀。
+
+## ⭐ 二分查找到底在找什么？
+
+把环展开为排序数组 `[0,25,50,75]`。key=30 时，找第一个大于等于 30 的位置，即 50；key=90 时找不到，绕回 0。Python 的 `bisect_left` 就是做这件事。若有 M 个虚拟节点，查找复杂度 O(log M)。生产环境还要处理空环、哈希碰撞、节点版本、并发更新和稳定哈希算法。
+
+```python
+from bisect import bisect_left
+positions = [0, 25, 50, 75]
+owners = ['A', 'B', 'C', 'D']
+def route(h):
+    if not positions:
+        raise RuntimeError('empty ring')
+    return owners[bisect_left(positions, h) % len(positions)]
+```
+
+## ⭐ Fixed Slots 与 Hash Ring：谁来决定搬哪一段？
+
+固定槽像 16384 个编号储物柜，每个柜子的归属由管理表决定；哈希环像沿街的快递站，由位置决定归属。Redis 加入节点并不会自动因为节点数量变化而改变 key 的 slot。管理员或自动化工具选择迁移哪些槽，迁移过程中 ASK 是临时转向，客户端向目标发送 ASKING 再发送命令；MOVED 表示应更新路由。
+
+固定槽并非必然比所有哈希环实现需要更多协调：环也要同步成员、所有权、迁移进度和故障状态。固定槽的优势是可以精确挑选搬迁单元；环的优势是可根据节点位置计算归属。两者都不能凭空恢复丢失的数据。
+
+## ⭐ 真实系统：节点挂了先找副本，不是先搬家
+
+假设 A 存主数据，B、C 存副本。A 短暂故障时，按系统的复制和故障转移协议由存活副本接管；永久故障才需要重建副本。若没有副本或备份，重新计算哈希只能告诉你新的目标位置，不能恢复原数据。多个 vnode 属于同一物理机器，不能算成多个独立副本。
+
+## 自测
+
+1. 为什么 Python 内置字符串 hash 不适合跨进程持久路由？（进程间可能随机化。）
+2. 为什么 vnode 无法解决单个热门 key？（同一个 key 仍映射到一个主归属。）
+3. 为什么不能在新节点加入后立即切换全部请求？（数据尚未复制完成。）
+4. Redis ASK 与 MOVED 的区别？（临时重定向与路由所有权更新。）
+5. 一致性哈希的 consistency 是不是 CAP 的 C？（不是，前者强调映射稳定性。）

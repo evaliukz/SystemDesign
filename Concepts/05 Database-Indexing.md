@@ -308,6 +308,9 @@ flowchart LR
 
 # 6. B-Tree Index ⭐ 最重要
 
+![架构示意图](images/05-database-indexing-figure-05-1.png)
+
+
 绝大多数传统关系型数据库的默认 Index 都基于：
 
 ```text
@@ -536,6 +539,11 @@ B-Tree：
 
 # 9. LSM Tree（Log-Structured Merge Tree）
 
+![架构示意图](images/05-database-indexing-figure-09-1.png)
+
+![架构示意图](images/05-database-indexing-figure-10-1.png)
+
+
 B-Tree 很适合读。
 
 但有些系统：
@@ -571,7 +579,7 @@ LSM Tree
 > **先快速写内存，再批量、顺序地写磁盘。**
 
 
-<img width="328" height="334" alt="image" src="https://github.com/user-attachments/assets/7da8f4f7-1b62-40fe-b288-36362290a3f4" />
+
 
 
 大致过程是先写入内存，再将满的 MemTable 刷写到磁盘；多个 SSTable 随后由后台 Compaction 合并：
@@ -690,7 +698,10 @@ LevelDB
 
 # 11. Hash Index (Interview不常见)
 
-<img width="451" height="217" alt="image" src="https://github.com/user-attachments/assets/ebdeab0d-501e-45db-847f-d95de6270686" />
+![架构示意图](images/05-database-indexing-figure-12-1.png)
+
+
+
 
 Hash Index：
 
@@ -753,6 +764,15 @@ WHERE age = 30 很好。
 ---
 
 # 12. Geospatial Index
+
+![架构示意图](images/05-database-indexing-figure-16-1.png)
+
+![架构示意图](images/05-database-indexing-figure-18-1.png)
+
+![架构示意图](images/05-database-indexing-figure-21-1.png)
+
+![架构示意图](images/05-database-indexing-figure-23-1.png)
+
 
 现在查询：
 
@@ -934,6 +954,9 @@ Design Twitter Search
 ---
 
 # 14. Composite Index（复合索引）⭐ 面试高频
+
+![架构示意图](images/05-database-indexing-figure-30-1.png)
+
 
 Composite Index：
 
@@ -1248,6 +1271,11 @@ flowchart LR
 ---
 
 # 19. Index 类型总表 ⭐
+
+![架构示意图](images/05-database-indexing-figure-33-1.png)
+
+![架构示意图](images/05-database-indexing-figure-34-1.png)
+
 
 | Index                  | 核心特点                                         | 最适合                  | 不适合                  | 大白话            |
 | ---------------------- | -------------------------------------------- | -------------------- | -------------------- | -------------- |
@@ -1792,3 +1820,106 @@ flowchart TD
 > **Primary / Clustered B+ Tree 可能直接存完整 row；Secondary B+ Tree 通常存 index key + primary key / row pointer。**
 >
 > **更多 Index 会提升查询速度，但增加写入成本和存储成本。**
+
+
+# 工程拓展：把索引理解到数据库内部
+
+## 1. B+ Tree 为什么只需要少量磁盘页？
+
+想象学校有一亿份档案，每个目录页可以指向 200 个下级页。三次分叉就能覆盖 800 万个叶子位置，四次覆盖 16 亿个位置。这只是扇出示意，真实容量还取决于键长度、页大小和填充率。根和热门内部页通常已经在 buffer cache 中，因此树高不等于实际磁盘读取次数。
+
+插入时，先找到叶子页；页满则分裂，父节点增加分隔键，必要时向上递归。删除可能产生空洞或需要合并，具体由引擎决定。B+ Tree 的叶子有序，通常可沿叶子顺序扫描范围。上文 O(log N) 是定位成本，返回 K 条记录还需要处理 K 条结果。
+
+## 2. PostgreSQL 与 InnoDB 回表区别
+
+PostgreSQL 普通 B-tree 叶子通常存 heap tuple 的 TID，找到后访问 heap。InnoDB 主键聚簇树叶子存整行，二级索引叶子存主键，因此查询完整行可能再走一次主键树。PostgreSQL 的 index-only scan 即使字段齐全，也可能因 MVCC 可见性检查而访问 heap；visibility map 标记 all-visible 时才容易真正避免访问。
+
+大白话：一个图书馆目录写书架地址，另一个目录先写档案编号，再用编号目录找档案。两者都叫索引，但实现不同。
+
+## 3. WAL、MemTable、SSTable：断电怎么办？
+
+LSM 写入像餐厅先把订单记在收银流水，再放到厨房白板。WAL（Write-Ahead Log）是可恢复流水，MemTable 是内存中的有序数据，SSTable 是已经刷到磁盘的不可变文件。通常写入 WAL 和 MemTable，按持久化策略确认成功。断电后内存丢失，可重放已持久化 WAL 恢复未 flush 数据。仅写入操作系统缓存不一定等于持久化，fsync 策略决定承诺。
+
+```mermaid
+flowchart LR
+  W[Write] --> L[WAL]
+  W --> M[MemTable]
+  M --> F[Flush]
+  F --> S[SSTable]
+  S --> C[Compaction]
+```
+
+读取 eva 时先查内存，再检查可能包含该 key 的磁盘文件，按版本选择最新可见记录。Bloom Filter 像门卫名单：说一定没有就跳过文件，说可能有还要检查。正常构建的 Bloom Filter 不会漏掉已加入的键，但可能误报。删除写入 tombstone，不能立刻扔掉删除标记，否则旧文件中的值可能复活；需满足版本、快照和复制等安全条件。
+
+Compaction 不是免费：一个 1GB 数据集可能在多个层级反复写入，产生 write amplification。读多个文件叫 read amplification；旧版本占用空间叫 space amplification。写入高峰时 compaction 跟不上可能造成写入停顿。LSM 并不保证所有写入场景都比 B-tree 快。
+
+## 4. Geohash、Quadtree 与 R-tree
+
+Geohash 把地图递归划成网格，附近地点常有相同前缀，但边界两侧的地点可能前缀不同。找 2km 内餐厅时，查询覆盖圆形的多个网格，再计算真实距离过滤。Quadtree 像把拥挤城市不断四等分，空旷山区保持大格子。R-tree 用包围矩形组织空间对象，适合空间相交和范围查找。候选筛选不等于精确距离判断。
+
+## 5. 倒排索引怎样处理 AND 查询？
+
+假设 security 的 posting list 是 [1,3,5,8]，agent 是 [2,3,8,9]。两个有序列表用双指针求交集得到 [3,8]。短语搜索还需词的位置；排名可能用 BM25 等方法。大小写、词干归一化决定 database 和 databases 是否被视为同一个词。搜索索引通常是派生数据，通过 CDC 或事件异步更新，不能替代交易数据库的权威记录。
+
+# 工程拓展：不用 Redis，如何一步一步优化 Read？
+
+## 案例：Ticketmaster 查询某场馆未来演出
+
+假设 Events 有 1 亿行，查询如下：
+
+```sql
+SELECT event_id, start_time, title
+FROM events
+WHERE venue_id = 42 AND start_time >= now()
+ORDER BY start_time, event_id LIMIT 20;
+```
+
+没有合适索引时，可能扫描大量行、过滤、排序。先建与查询一致的索引：
+
+```sql
+CREATE INDEX events_venue_time ON events
+  (venue_id, start_time, event_id) INCLUDE (title);
+```
+
+先定位 venue_id=42 的区间，再从当前时间开始顺序读 20 条。INCLUDE 的 title 用于覆盖查询，不参与排序。假设符合条件的记录有 10 万条，合适的索引加 LIMIT 有机会只读很小一部分；不是承诺固定 I/O 次数。
+
+## 如何确认索引真的生效？
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT event_id, start_time, title FROM events
+WHERE venue_id = 42 AND start_time >= now()
+ORDER BY start_time, event_id LIMIT 20;
+```
+
+看 Seq Scan / Index Scan / Index Only Scan、实际行数与估计行数、Sort、Buffers hit/read、执行时间。EXPLAIN ANALYZE 会实际执行语句，生产环境慎用昂贵查询和写操作。若 99% 的记录都符合条件，顺序扫描可能更便宜。低基数字段也并非不能索引：若只有 0.1% 的订单 pending，可用 PostgreSQL partial index：
+
+```sql
+CREATE INDEX pending_orders ON orders(created_at)
+WHERE status = 'pending';
+```
+
+## 常见索引失效或效果差的例子
+
+| 查询 | 问题 | 改进 |
+|---|---|---|
+| WHERE lower(email)=... | 普通 email 索引未必匹配表达式 | 表达式索引或统一存储格式 |
+| WHERE created_at::date = ... | 对列做转换 | 改为时间范围，注意时区 |
+| WHERE title LIKE '%abc%' | 前导通配符 | 全文或 trigram 索引，按语义选择 |
+| OFFSET 100000 LIMIT 20 | 仍需跳过大量记录 | keyset pagination |
+| SELECT * | 回表与网络传输增加 | 只取需要字段 |
+
+联合索引不是绝对的最左前缀禁令：优化器可能采用 skip scan 或其他策略，但不要依赖它替代符合主要查询的列顺序。多个单列索引也可能通过 bitmap 合并，却不一定能同时满足排序。
+
+## 优化阶梯
+
+1. 测量 p95/p99、慢查询、CPU、I/O、锁等待和连接池。
+2. 修正 SQL、N+1、分页、返回字段，建立正确索引并验证执行计划。
+3. 对重复昂贵聚合考虑 materialized view 或预计算，明确刷新延迟。
+4. 读流量仍过大时考虑 read replica，注意复制延迟与 read-your-writes。
+5. 热点重复读取且允许短暂旧值时考虑 Redis；缓存命中率低时可能收益有限。
+6. 单机容量或写入瓶颈才考虑分片，不能用读缓存掩盖所有问题。
+
+**面试英文：** Before introducing Redis, I would inspect query plans, optimize access patterns, and add targeted composite or covering indexes. If the database is still saturated, I would consider read replicas or caching depending on the freshness requirements and workload.
+
+自测：为什么 B+ Tree 比二叉树更适合磁盘？为什么 WAL 不能被 MemTable 替代？为什么覆盖索引在 PostgreSQL 不一定完全避免回表？为什么 99% 命中的过滤条件可能走全表扫描？能解释这些问题，就不只是记住了索引名称。

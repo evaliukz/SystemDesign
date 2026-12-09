@@ -1,3 +1,938 @@
+# Cache & Distributed Cache — 深度学习笔记
+
+学习顺序：基础使用 → 分布式缓存设计 → 工程拓展。前两部分保留已有笔记，第三部分补充工程边界和面试案例。所有数字为教学假设。
+
+# 第一部分：Caching 基础
+
+# Cache（缓存）系统设计笔记
+
+## 一、为什么需要 Cache？
+
+### 大白话理解
+
+假设你家楼下有一家超市。
+
+每次你想喝可乐，都要：
+
+```mermaid
+flowchart LR
+    Home["家"] -->|开车 30 分钟| Store["超市"]
+```
+
+一天去几十次，非常浪费时间。
+
+于是你决定：
+
+```text
+家里的冰箱
+```
+
+放几瓶可乐。
+
+以后：
+
+```mermaid
+flowchart LR
+    Want["想喝"] --> Fridge["打开冰箱"] --> Drink["拿出来"]
+```
+
+几秒钟就完成。
+
+数据库就是：
+
+```text
+超市
+```
+
+Redis Cache 就是：
+
+```text
+家里的冰箱
+```
+
+冰箱放的是**最常用的东西**，不是所有东西。
+
+所以：
+
+> **Cache = 把最常访问的数据提前放到内存里，下次直接拿，不再访问数据库。**
+
+---
+
+## 二、系统里的 Cache
+
+```text
+            User
+              │
+              ▼
+         API Server
+          /      \
+         /        \
+ Redis Cache   PostgreSQL
+```
+
+例如：
+
+用户访问：
+
+```http
+GET /users/123
+```
+
+流程：
+
+```mermaid
+flowchart TD
+    Request["GET /users/123"] --> Redis{"查 Redis"}
+    Redis -->|Hit| Return["直接返回（约 1ms）"]
+    Redis -->|Miss| DB["查 PostgreSQL（20~50ms）"]
+    DB --> Fill["写入 Redis"]
+    Fill --> Return
+```
+
+后续访问通常命中 Redis 并直接返回，数据库压力因此下降。
+
+---
+
+## 三、Cache Architectures
+
+### 1. Cache-Aside（旁路缓存，也叫 Lazy Loading／懒加载；默认答案）
+
+系统设计面试如果没有特殊要求：
+
+**默认回答 Cache Aside。**
+
+Cache-Aside 的意思是应用（Application）自己先查 Cache（缓存）；没命中时再查 Database（数据库），并把查到的数据写回 Cache。它就像：**冰箱没有可乐，我才去超市买；买回来以后顺便放进冰箱。**
+
+ 
+
+![缓存架构示意图](images/06-caching-figure-08-1.png)
+
+
+
+
+流程：
+
+```mermaid
+flowchart TD
+    Client --> API --> Cache{"Redis"}
+    Cache -->|Hit| Return["Return"]
+    Cache -->|Miss| DB["PostgreSQL"]
+    DB --> Set["Redis.set()"]
+    Set --> Return
+```
+
+优点：
+
+* 按需缓存，不浪费内存
+* Redis 挂了还能访问数据库
+* 实现简单，是互联网最常见方案
+
+---
+
+### 2. Write-Through Caching（写穿缓存）
+
+Write-Through 的意思是：
+
+应用只写 Cache，Cache 再同步写 Database。只有 Cache 和 Database 都写成功，写操作才算完成。
+
+
+
+![缓存架构示意图](images/06-caching-figure-10-1.png)
+
+
+
+
+流程：
+
+```mermaid
+flowchart TD
+    App["Application（应用）"] -->|写入| Cache["Cache（缓存）"]
+    Cache -->|同步写入| DB["Database（数据库）"]
+    DB -->|两边都成功| Success["Return success（返回成功）"]
+```
+
+也就是说：
+
+Application 不直接写 Database
+
+Application 只写 Cache
+
+Cache 负责把数据写到 Database
+大白话例子
+
+你买了一瓶牛奶。
+
+Write-Through 就像：
+
+你先把牛奶放进冰箱
+
+冰箱管理员立刻同步更新超市库存系统
+
+冰箱和超市库存都更新成功以后
+
+才告诉你：完成
+
+所以它能让缓存和数据库在写入时一起更新，读到新数据的机会更高；但写请求要等待两边完成，因此通常更慢。它并不代表绝对安全，仍要考虑后面提到的 Dual-Write Problem（双写问题）。
+
+优点：
+
+1. 读数据比较新
+
+因为写入时 Cache 和 Database 都更新了，所以之后读 Cache 通常能读到新数据。
+
+适合：
+
+写完马上读
+
+需要较强一致性
+
+2. 业务代码简单
+
+理论上 Application 只需要写 Cache。
+
+Database 写入逻辑由 Cache 层或 caching framework 处理。
+
+缺点
+
+1. 写入慢
+
+因为写操作要等两件事都完成：
+
+写 Cache
+
+写 Database
+
+所以 latency 更高。
+
+2. 可能污染 Cache
+
+有些数据写完后很少被读。
+
+但 Write-Through 会把所有写入都放进 Cache。
+
+这会浪费缓存空间。
+
+大白话：
+
+你把所有买回来的东西都塞进冰箱。
+但有些东西你可能根本不会马上吃。
+冰箱空间被不常用的东西占满了。
+
+3. 仍然有 Dual-Write Problem（双写问题）
+
+虽然听起来 Cache 帮你写 Database 很安全，但本质上仍然是两个系统写入：
+
+Cache
+
+Database
+
+可能出现：
+
+Cache 写成功，Database 写失败
+
+或者
+
+Database 写成功，Cache 写失败
+
+这样两个系统就不一致。
+
+需要处理失败和恢复，例如：
+
+retry
+
+error handling
+
+rollback
+
+eventual consistency
+
+distributed transaction
+
+但分布式事务通常很复杂，也很贵。
+
+Redis 是否原生支持 Write-Through？通常不原生支持。
+
+Redis 本身主要是一个 Cache / Data Structure Store。
+
+如果要实现 Write-Through，通常需要：
+
+Application code（应用代码）
+
+Caching framework（缓存框架）
+
+Cache library with datastore plugin（带数据存储插件的缓存库）
+
+也就是说，不是简单地：
+
+redis.set()
+
+Redis 就自动帮你写数据库。
+
+你需要额外代码或框架实现。
+
+什么时候用 Write-Through？
+
+适合：
+
+读必须尽量新
+
+写可以稍微慢一点
+
+写完后很快会被读
+
+例如：
+
+用户 profile
+
+配置数据
+
+权限信息
+
+某些业务状态
+
+### 3. Write-Behind（Write-Back，写后缓存／回写缓存）
+
+定义
+
+Write-Behind，也叫 Write-Back。
+
+意思是：
+
+应用先写 Cache，Cache 立刻返回成功，然后后台异步写 Database。
+
+
+
+![缓存架构示意图](images/06-caching-figure-11-1.png)
+
+
+
+
+流程：
+
+```mermaid
+flowchart TD
+    App["Application（应用）"] -->|写入| Cache["Cache（缓存）"]
+    Cache -->|先立即返回| Success["Return success immediately（立刻返回成功）"]
+    Cache -.->|之后异步、批量写入| DB["Database（数据库）"]
+```
+
+大白话例子
+
+你买了一瓶牛奶。
+
+Write-Behind 就像：
+
+你先把牛奶放进冰箱
+
+马上告诉你：完成
+
+至于超市库存系统
+
+晚上再统一更新
+
+所以它非常快，但有风险。
+
+优点
+
+1. 写入非常快
+
+Application 不需要等 Database。
+
+只要 Cache 写成功，就返回成功。
+
+2. 可以批量写 Database
+
+Cache 可以把很多写操作合并后再写数据库。
+
+例如：
+
+1000 次 counter update
+
+合并成 1 次 database write
+
+这对高写入系统非常有用。
+
+缺点
+
+1. 可能丢数据
+
+如果数据还没写入 Database，Cache 就挂了：
+
+Cache 中的新数据丢失
+
+Database 还没来得及保存
+
+这就是最大风险。
+
+2. Cache 和 Database 会短暂不一致
+
+因为 Database 是之后才更新的。
+
+所以短时间内：
+
+Cache = 新值
+
+Database = 旧值
+
+什么时候用 Write-Behind？
+
+适合：
+
+写入吞吐要求极高
+
+可以接受 eventual consistency
+
+少量数据丢失可以接受
+
+例如：
+
+metrics
+
+logs
+
+analytics pipeline
+
+计数器
+
+点击量
+
+浏览量
+
+不适合：
+
+支付
+
+订单
+
+库存扣减
+
+银行余额
+
+大白话：
+
+点击量丢几条可以接受。
+
+银行转账丢一条绝对不行。
+
+### 4. Read-Through Caching（读穿缓存）
+
+Read-Through 的意思是：
+
+Application 只和 Cache 交互。Cache Miss 时，由 Cache 自己去 Database 读取数据并回填。
+
+
+
+![缓存架构示意图](images/06-caching-figure-12-1.png)
+
+
+
+流程：
+
+```mermaid
+flowchart TD
+    App["Application（应用）"] --> Cache{"Cache（缓存）"}
+    Cache -->|Hit（命中）| Return["Return（返回）"]
+    Cache -->|Miss（未命中）| DB["Database（数据库）"]
+    DB -->|回填缓存| Stored["Cache stores value（缓存保存数据）"]
+    Stored --> Return
+```
+
+大白话例子：
+
+你想喝可乐。
+
+Read-Through 就像：
+
+你只问冰箱管理员：有没有可乐？
+
+如果冰箱有，管理员直接给你。
+
+如果冰箱没有，管理员自己去超市买回来，放进冰箱，再给你。
+
+你不需要知道超市在哪里。
+
+
+## 四种 Cache Pattern 对比
+
+| Pattern                            | Application 与谁交互？                     | Database 更新/读取方式                                                                           | 优点                                  | 缺点                                      | 适合场景                                  |
+| ---------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------- | --------------------------------------- | ------------------------------------- |
+| **Cache-Aside（Lazy Loading）⭐ 最常见** | **Application 自己操作 Cache 和 Database** | **Cache Miss 时，Application 查询 Database，再写回 Cache；写数据时通常更新 Database 后删除 Cache（Invalidate）** | 实现简单、Redis 最常见、Cache 按需加载、不污染缓存     | 第一次访问会 Cache Miss；需要应用自己维护缓存逻辑          | **绝大多数互联网系统（默认方案）**                   |
+| **Write-Through**                  | **Application 只写 Cache**              | **Cache 同步写 Database，只有两边都成功才返回**                                                          | Cache 和 Database 一致性较好；写完马上读基本都是新数据 | 写入慢；可能污染 Cache；仍有 Dual-Write 问题         | 用户资料、配置、权限等需要较新数据的场景                  |
+| **Write-Behind（Write-Back）**       | **Application 只写 Cache**              | **Cache 异步批量写 Database**                                                                   | 写入速度最快；吞吐量高；可批量写数据库                 | Cache 挂掉可能丢数据；只能保证 Eventual Consistency | Metrics、Logs、Analytics、Counter 等高写入场景 |
+| **Read-Through**                   | **Application 只读 Cache**              | **Cache Miss 时，Cache 自己查询 Database、写入 Cache，再返回**                                          | Application 代码最简单；缓存逻辑统一            | 实现复杂；需要专门的 Cache Framework；Redis 中较少使用  | CDN、Cache Proxy、专用缓存基础设施              |
+
+---
+
+## 大白话理解
+
+### Cache-Aside（最常见）
+
+> **自己去冰箱找，没有再自己去超市买，买回来顺手放进冰箱。**
+
+---
+
+### Write-Through
+
+> **把东西放进冰箱，冰箱管理员立刻帮你登记超市库存，两边都成功才算完成。**
+
+---
+
+### Write-Behind
+
+> **先放冰箱，马上告诉你完成，晚上再统一登记超市库存。**
+
+---
+
+### Read-Through
+
+> **你只问冰箱管理员。没有的话，他自己去超市买回来，再放进冰箱给你。**
+
+
+## 四、还有哪些 Cache？
+
+### 1. External Cache（Redis）
+
+![缓存架构示意图](images/06-caching-figure-02-1.png)
+
+
+
+就是：
+
+**公共冰箱。**
+
+所有服务器都能访问。
+
+适合：
+
+* 用户信息
+* 热门帖子
+* Session
+* 配置
+* Feature Flags
+
+---
+
+### 2. CDN
+
+![缓存架构示意图](images/06-caching-figure-04-1.png)
+
+
+
+大白话：
+
+假设微软总部在西雅图。
+
+印度用户下载图片：
+
+```mermaid
+flowchart LR
+    India["印度用户"] -->|300ms| Seattle["西雅图"]
+```
+
+300ms。
+
+如果：
+
+印度本地放一个图片副本：
+
+```mermaid
+flowchart LR
+    India["印度用户"] -->|20ms| CDN["印度 CDN"]
+```
+
+20ms。
+
+CDN就是：
+
+> **把图片提前放到离用户最近的地方。**
+
+主要缓存：
+
+* 图片
+* 视频
+* CSS
+* JS
+
+---
+
+### 3. Client Cache
+
+![缓存架构示意图](images/06-caching-figure-06-1.png)
+
+
+
+就是：
+
+**用户自己家里的冰箱。**
+
+例如：
+
+浏览器：
+
+已经下载过Logo。
+
+第二次打开：
+
+不用联网。
+
+直接：
+
+```mermaid
+flowchart LR
+    Browser["浏览器"] --> Local["本地硬盘"]
+```
+
+手机App：
+
+离线还能看昨天的数据。
+
+---
+
+### 4. In-Process Cache
+
+![缓存架构示意图](images/06-caching-figure-07-1.png)
+
+
+
+这是：
+
+**桌子上的水杯。**
+
+桌子：
+
+Redis：
+
+```mermaid
+flowchart LR
+    Desk["桌子上的水杯"] -->|伸手拿：0.01ms| Local["本机内存"]
+    Kitchen["厨房的冰箱"] -->|起身、走过去、拿回来：1ms| Redis["Redis"]
+```
+
+虽然Redis已经很快。
+
+但：
+
+本机内存：
+
+更快。
+
+适合：
+
+* Config
+* Feature Flag
+* Hot Key
+* 小型配置
+
+缺点：
+
+每台服务器都有自己的水杯。
+
+彼此不知道对方改了什么。
+
+如果服务反复读取相同的少量数据，可以把它们放进进程内缓存（In-Process Cache）。从本机内存读取通常比访问 Redis 更快，因为不需要经过网络调用（Network Call）。
+
+
+## 五、Cache Eviction（缓存淘汰）
+
+缓存不是无限大的。
+
+冰箱满了。
+
+必须扔东西。
+
+### LRU（默认）
+
+大白话：
+
+冰箱：
+
+```
+牛奶（昨天喝）
+
+可乐（刚喝）
+
+酸奶（刚喝）
+
+鸡蛋（半个月没碰）
+```
+
+先扔：
+
+```
+鸡蛋
+```
+
+因为：
+
+最久没用。
+
+---
+
+### LFU
+
+不是看多久没用。
+
+而是：
+
+看谁最少用。
+
+例如：
+
+```
+可乐
+
+100次
+
+牛奶
+
+80次
+
+酸奶
+
+2次
+```
+
+删：
+
+```
+酸奶
+```
+
+---
+
+### TTL
+
+例如：
+
+牛奶。
+
+保质期：
+
+```
+7天
+```
+
+到了：
+
+自动扔掉。
+
+Redis：
+
+```
+user:123
+
+TTL=10min
+```
+
+10分钟后自动过期。
+
+TTL通常配合LRU一起使用。
+
+---
+
+## 六、Cache常见问题
+
+### ① Cache Consistency（缓存一致性）
+
+数据库：
+
+```
+Eva
+```
+
+Redis：
+
+```
+Eva
+```
+
+用户改名字：
+
+```
+EvaL
+```
+
+数据库：
+
+更新成功。
+
+Redis：
+
+还是：
+
+```
+Eva
+```
+
+别人看到旧名字。
+
+解决方案：
+
+更新数据库后：
+
+```
+DELETE Redis
+```
+
+下次访问：
+
+重新加载。
+
+---
+
+### ② Cache Stampede（缓存雪崩）
+
+![缓存架构示意图](images/06-caching-figure-15-1.png)
+
+
+
+大白话：
+
+超市：
+
+每天：
+
+```
+上午9点
+
+发免费鸡蛋
+```
+
+结果：
+
+9点整：
+
+```
+1000人
+
+一起冲进去
+```
+
+超市瞬间瘫痪。
+
+缓存也是一样。
+
+例如：
+
+```
+热门首页
+
+TTL=60秒
+```
+
+一分钟后：
+
+同时失效。
+
+1000个请求：
+
+全部访问数据库。
+
+数据库崩了。
+
+解决方案：
+
+让：
+
+**第一个人去超市买鸡蛋。**
+
+其他999个人：
+
+站门口等。
+
+等第一人回来：
+
+大家一起拿。
+
+这就是：
+
+**Request Coalescing（Single Flight）**。
+
+---
+
+### ③ Hot Key（热点Key）
+
+假设：
+
+Taylor Swift发新歌。
+
+所有人都访问：
+
+```
+user:taylorswift
+```
+
+Redis：
+
+只有这一台机器负责。
+
+结果：
+
+这一台Redis被打爆。
+
+解决：
+
+* 多复制几个副本
+* 本地缓存（In-Process Cache）
+* Rate Limiting
+
+---
+
+## 七、什么时候主动提出 Cache？
+
+看到下面情况，就应该想到 Cache：
+
+✅ 数据库CPU很高
+
+✅ 查询很多、更新很少（Read Heavy）
+
+✅ 查询耗时30~50ms，需要<10ms
+
+✅ 同样的数据被反复查询
+
+例如：
+
+```
+用户资料
+
+热门帖子
+
+推荐列表
+
+排行榜
+
+首页Feed
+```
+
+---
+
+## 八、系统设计回答模板
+
+回答顺序：
+
+```mermaid
+flowchart TD
+    A["1. 为什么需要 Cache（数据库瓶颈）"] --> B["2. Cache 什么（热点、读多写少）"]
+    B --> C["3. Redis + Cache Aside"]
+    C --> D["4. LRU + TTL"]
+    D --> E["5. Cache Consistency"]
+    E --> F["6. Cache Stampede"]
+    F --> G["7. Hot Key"]
+```
+
+---
+
+# 一句话总结
+
+> **数据库像超市，Redis像家里的冰箱。**
+>
+> **先打开冰箱，没有再去超市；买回来顺便放进冰箱。**
+
+这就是 **Cache Aside**，也是系统设计面试默认的缓存方案。
+
+
+# 第二部分：Distributed Cache 设计
+
 # Design a Distributed Cache（设计分布式缓存）
 
 ## 1. 为什么需要 Cache（缓存）？
@@ -38,7 +973,17 @@ flowchart TD
 
 分布式缓存的主要目标是：**响应更快、承受更多流量、降低单点故障风险，并且可以通过增加机器进行水平扩展（horizontal scaling）**。
 
-<img width="639" height="534" alt="image" src="https://github.com/user-attachments/assets/0befe9d2-0c5c-41f6-8d08-dcf53e1d6b2f" />
+
+教学重绘（非原图）：
+
+```mermaid
+flowchart LR
+ A[Application] --> C[Cache client]
+ C --> S1[Shard A]
+ C --> S2[Shard B]
+ C --> S3[Shard C]
+```
+
 
 ## 3. Distributed Cache 的好处
 
@@ -351,13 +1296,32 @@ flowchart TD
 不同机器上的配置容易不一致
 ```
 
-<img width="710" height="205" alt="image" src="https://github.com/user-attachments/assets/dc65731f-88fb-4891-8b94-afef20538324" />
+
+教学重绘（非原图）：
+
+```mermaid
+flowchart TD
+ A[App A] --> F1[Local config v1]
+ B[App B] --> F2[Local config v2]
+ F1 --> S1[Old node list]
+ F2 --> S2[New node list]
+```
+
 
 ### Solution 2：Centralized Configuration（集中式配置）
 
 所有客户端从中央配置读取 server list。相比每台机器各自维护配置更容易管理，但仍可能需要人工更新，也需要处理健康检查。
 
-<img width="697" height="393" alt="image" src="https://github.com/user-attachments/assets/266d09a2-b5a7-49b5-a185-a505cc8634ed" />
+
+教学重绘（非原图）：
+
+```mermaid
+flowchart TD
+ A[App A] --> C[Central config]
+ B[App B] --> C
+ C --> L[Node list]
+```
+
 
 ### Solution 3：Configuration Service（配置服务）
 
@@ -372,7 +1336,17 @@ flowchart TD
 
 这种方式最复杂，但通常最可靠。可以把它想成实时地图服务：不用让每个人拿着旧地图，而由一个中心服务告诉客户端哪些缓存节点还正常、哪些坏了、哪些是新加入的。
 
-<img width="661" height="400" alt="image" src="https://github.com/user-attachments/assets/fac85f96-fd31-4036-bd18-9f4f34b32161" />
+
+教学重绘（非原图）：
+
+```mermaid
+flowchart TD
+ S[Cache nodes] --> H[Health checks]
+ H --> C[Configuration service]
+ C -->|versioned update| A[Client A]
+ C -->|versioned update| B[Client B]
+```
+
 
 ## 19. Availability（可用性）：Primary + Replica（主节点 + 副本）
 
@@ -399,7 +1373,18 @@ Primary 挂掉时，可以提升一个 Replica 接替。
 
 ## 20. Cache Server Internals（缓存服务器内部结构）
 
-<img width="805" height="344" alt="image" src="https://github.com/user-attachments/assets/0b619823-aeba-43ab-b951-8a51558d12ef" />
+
+教学重绘（非原图）：
+
+```mermaid
+flowchart LR
+ K[Key] --> H[Hash map]
+ H --> N[Linked list node]
+ N --> V[Value and expiry]
+ Head[Most recent] <--> N
+ N <--> Tail[Least recent]
+```
+
 
 每台 Cache Server 内部主要有：
 
@@ -433,7 +1418,20 @@ LRU（Least Recently Used，最近最少使用）
 
 最终设计如下：
 
-<img width="688" height="624" alt="image" src="https://github.com/user-attachments/assets/28ed3670-5417-40bc-a92e-9a39a7359d94" />
+
+教学重绘（非原图）：
+
+```mermaid
+flowchart TD
+ A[Application] --> C[Cache client]
+ M[Configuration service] --> C
+ C --> P[Shard primary]
+ P --> R1[Replica 1]
+ P --> R2[Replica 2]
+ P --> O[Monitoring]
+ A --> D[Database]
+```
+
 
 ```mermaid
 flowchart TD
@@ -711,3 +1709,171 @@ Monitoring：关注 hit / miss rate、latency、memory usage、hot keys 和 node
 ```
 
 最重要的取舍是：**缓存提升读取性能并减轻数据库压力，但引入了数据一致性、过期失效、节点故障、热点分片和额外运维成本等问题。**设计时要依据业务对数据新鲜度、可用性、延迟和成本的要求选择策略。
+
+
+
+# 第三部分：工程拓展 — 从会背概念到会设计系统
+
+## 1. 先算账：缓存到底能救数据库多少？
+
+假设商城每秒 20,000 次读取，数据库只能稳定处理 2,000 QPS。缓存命中率 95% 时，正常情况下 DB 约承受 1,000 QPS；命中率跌到 80% 就变成 4,000 QPS。缓存全部失效时则可能达到 20,000 QPS。就像超市原本每天只接待附近居民，突然全城冰箱坏了，所有人一起涌来。
+
+注意：这是每次 miss 触发一次数据库查询的简化估算，不含重试、后台刷新和合并请求。若 cache lookup 1ms，miss 后 DB 30ms，则平均延迟约 1 + 0.05 × 30 = 2.5ms（不含回填）。原笔记 EAT 中 Miss Time 应理解为完整 miss 路径耗时。平均值很漂亮也不代表 p99 很低：最慢的 1% 仍可能走数据库。
+
+容量也要算：500 万个热点对象，每个 2KB，裸数据约 10GB；一主一副本约 20GB，再加 key、对象元数据、碎片和扩容余量。不要把 Redis 的 maxmemory 当作机器全部 RAM。
+
+## 2. Cache-Aside：最值得练熟的代码
+
+```python
+def get_user(user_id):
+    key = f"user:{user_id}"
+    cached = cache.get(key)
+    if cached is not None:
+        return decode(cached)
+    user = db.get_user(user_id)
+    if user is not None:
+        cache.set(key, encode(user), ttl=300)
+    return user
+```
+
+真实工程还要区分 miss、缓存连接失败、缓存中明确保存的 NOT_FOUND。不能把所有异常都当成普通 miss 后无限制访问 DB。Redis 挂了仍可回源只是能力，不是容量保证。
+
+### 为什么先更新 DB 再删除 Cache？
+
+如果先删除冰箱里的旧牛奶，再去超市修改库存，中间有人来买，可能把旧牛奶重新放回冰箱。先提交 DB 再删除能缩小这个窗口，但不是原子事务。
+
+| 时间 | Reader | Writer |
+|---|---|---|
+| T1 | miss，读取 DB 旧值 v1 | |
+| T2 | 暂停，尚未回填 | DB 提交 v2 |
+| T3 | | 删除 cache |
+| T4 | 回填 v1 | |
+
+最后 cache 仍然是 v1。这就是 stale fill race。TTL 可以限制单次旧值回填的寿命，但不能证明从 DB 更新开始的绝对陈旧上限（例如落后副本反复回填）。
+
+### 如何处理？
+
+- 普通用户资料：DB commit → DEL，短 TTL，失败重试。
+- 可靠失效：DB 同一事务写 outbox；worker 消费事件并重试 DEL。事件可能重复，删除应幂等；这解决事件丢失风险，不自动消除 stale fill。
+- 版本控制：缓存记录带版本；原子比较版本后写入，并保留版本水位或 tombstone，避免删除后旧 reader 重新填入。单纯比较当前 cache value 不够，因为 key 可能已被删除。
+- 严格正确性：余额、库存扣减、权限撤销等关键决策使用权威数据或明确的一致性协议，不依赖普通 TTL 缓存。
+
+英文：Cache invalidation after a database commit is a reasonable default, but it is not atomic and does not eliminate stale-fill races.
+
+## 3. 三种容易混淆的故障
+
+| 场景 | 冰箱例子 | 处理 |
+|---|---|---|
+| Penetration（穿透） | 不存在的商品，每次都跑超市 | 短 TTL negative cache、参数验证、Bloom filter |
+| Stampede（击穿/重建风暴） | 一瓶热门牛奶到期，千人同时去买 | Single Flight、锁、提前刷新 |
+| Avalanche（雪崩） | 全城冰箱同时断电 | TTL jitter、分批预热、限流、隔离、降级 |
+
+术语在不同资料里有交叉，面试时先描述实际故障，不必争论中文名称。
+
+### Single Flight 详细推演
+
+1000 个请求同时 miss，第一位成为 loader，其他请求等待同一个 future。loader 读取 DB 并回填后唤醒等待者。单进程合并只能保证每台应用服务器一个 loader；100 台应用仍可能产生 100 次 DB 查询。跨机器可用带超时的分布式锁，拿锁后再次查 cache；释放锁时验证 owner token，避免误删别人的锁。锁超时后旧 loader 仍可能继续执行，因此严格写入还需版本或 fencing 机制。
+
+TTL jitter 示例：300 + random(0, 60) 秒，把大量 key 的过期时间分散开。它不能解决单个超级热门 key 的同时 miss。Stale-while-revalidate 则允许短时间返回旧值，同时后台刷新；只适用于允许陈旧的业务。
+
+## 4. LRU 为什么要 Hash Map + Doubly Linked List？
+
+冰箱只能放三个物品。按访问顺序（左边最新）：
+
+| 操作 | 队列 | 淘汰 |
+|---|---|---|
+| put A | A | 无 |
+| put B | B A | 无 |
+| put C | C B A | 无 |
+| get A | A C B | 无 |
+| put D | D A C | B |
+
+只用链表，找 A 可能需要从头走；只用哈希表，不知道谁最久没用。两者结合：map[key] 指向链表节点，找到后断开前后指针再插到头部，尾部就是淘汰对象。平均 O(1) 查找和移动。
+
+```python
+from collections import OrderedDict
+class LRU:
+    def __init__(self, capacity):
+        assert capacity > 0
+        self.capacity = capacity
+        self.data = OrderedDict()
+    def get(self, key):
+        if key not in self.data:
+            return None
+        self.data.move_to_end(key)
+        return self.data[key]
+    def put(self, key, value):
+        self.data[key] = value
+        self.data.move_to_end(key)
+        if len(self.data) > self.capacity:
+            self.data.popitem(last=False)
+```
+
+这是按条数限制的教学实现，不含 TTL、并发锁、字节容量和网络。Redis 的 LRU/LFU 是近似策略，不等于严格维护一条全局链表。TTL 是数据何时不可再用；eviction 是空间不够时删谁。两者独立。
+
+## 5. 分布式路由：为什么 Load Balancer 不够？
+
+普通 LB 像随机分配收银员；cache client 像根据储物柜号码找指定柜子。PUT user:123 到 A 后，GET 若被随机发到 B 就 miss。必须使用稳定的 key routing。
+
+通用设计可用 consistent hashing；Redis Cluster 实际使用 16384 个固定 hash slots，CRC16(key) % 16384（有 hash tag 时按规则使用 tag）。客户端维护 slot → node 映射。MOVED 表示应更新路由，ASK 表示迁移期间临时转发并发送 ASKING。新增节点不代表自动均匀搬迁所有 slots，需要协调迁移。
+
+Hot shard 是很多 key 集中在一台；hot key 是单个 key 本身流量过大。增加分片能缓解前者，不一定缓解后者。比如明星资料 50,000 QPS，分成 100 个 shard 仍然只有一个负责该 key。可用短 TTL L1 cache、读副本、请求合并；热点写计数器则可分桶后聚合，但读取不再是一次简单 get。
+
+## 6. 高可用：复制不等于分片，也不等于强一致
+
+三个 shard 各一主一副本是六台节点：分片扩容量，复制保可用。主节点写入 v2 后立即 ACK，副本尚未收到 v2，主节点故障并切换，可能丢失刚确认的缓存写入。对于可重建缓存，回源重建通常可以接受；对于 write-behind 尚未落库的数据则可能是永久丢失。
+
+同步复制也不自动保证所有读都是最新的：还要看确认条件、读取路由、故障切换协议。Redis WAIT 可以增加复制确认数量，但不是强一致事务保证。旧主重新上线应先重新同步并避免双主写入。
+
+配置服务维护版本化节点列表，客户端 watch 或定期刷新。健康检查失败不等于机器一定死亡（也可能网络分区），不能仅凭一次超时就任意提升副本。控制面不可用时，可短期使用 last-known-good 路由并限制重试。
+
+## 7. Write-Behind 的可靠性：为什么日志队列比普通缓存更重要？
+
+浏览量可以将 1000 次 +1 聚合为一次 +1000；但如果业务要求每次都不能丢，先把事件写入持久化日志，再确认接收。消费者批量写 DB，使用 event ID 去重，提交成功后才确认消费。重试时不能重复加 1000。队列积压要监控，并有背压。普通 Redis eviction 不应删除尚未持久化的 dirty data。
+
+Write-through 也不是 Redis SET 自动写 PostgreSQL；需要应用或缓存框架实现。Write-around 更新已存在的 key 时仍需失效旧缓存。Read-through 是读路径封装，可以和不同写策略组合，不是四种完全互斥的系统。
+
+## 8. Redis 实战细节
+
+- Pipeline：假设 RTT 1ms，100 条顺序命令约有 100ms 网络等待；一次 pipeline 可显著减少往返，但服务器仍需执行 100 条命令。Pipeline 不保证原子性。
+- MULTI/EXEC：命令组顺序执行，不等于 SQL 的失败回滚；Lua 可原子执行短小逻辑，但长脚本会阻塞其他命令。
+- RDB 是快照，AOF 是追加操作日志；持久化策略影响重启恢复与丢失窗口，不能替代业务数据库的事务保证。
+- Bloom filter 的无假阴性结论要求正确维护、没有不安全删除且查询对应同一集合版本；过时的过滤器可能错误挡住新建记录。
+
+## 9. 完整面试案例：商品详情页
+
+GET /products/42 读取名称、描述、图片 URL、价格、库存。不要把所有字段用同一个 TTL：图片走 CDN，描述可缓存几分钟，价格按业务允许的新鲜度设置短 TTL 并主动失效，库存展示可近似但下单必须走权威库存事务。
+
+```mermaid
+flowchart TD
+ U[Browser] --> CDN[CDN: images]
+ U --> API[Product API]
+ API --> L1[Local hot cache]
+ L1 -->|miss| R[Redis cluster]
+ R -->|miss| DB[Product database]
+ W[Product update] --> DB
+ DB --> O[Outbox event]
+ O --> I[Invalidation worker]
+ I --> R
+ I --> L1
+```
+
+图中 L1 失效通知可能丢失，因此仍需短 TTL 或版本校验。多租户 key 包含 tenant ID；个性化响应不能只用 product ID 做共享 key。缓存前后都要保证授权语义，避免把 Alice 的私人数据返回给 Bob。
+
+监控：hit rate 按 endpoint 分组、p95/p99 latency、evicted keys、expired keys、内存、DB QPS、连接数、复制 lag、回填失败、hot key、outbox lag。故障演练：关闭一个 cache node，观察 DB 是否过载；用限流、超时、熔断、分批预热控制恢复速度。
+
+## 10. 面试自测
+
+| 追问 | 答案核心 |
+|---|---|
+| 有索引还要 Redis 吗？ | 索引让 DB 找得快，缓存避免重复访问 DB；先测量瓶颈 |
+| 为什么不缓存所有数据？ | 容量、命中率、污染、一致性成本 |
+| TTL 和 LRU 区别？ | 保质期 vs 空间不足时淘汰谁 |
+| 先删 cache 再写 DB 可以吗？ | 有旧值回填窗口；先 commit 再删也不是原子 |
+| 100 台应用如何 single flight？ | 本地合并不跨进程；分布式协调或允许有限重复 |
+| Redis 挂了直接查 DB？ | 先确认 DB 容量，限流与降级 |
+| 分片能解决单 hot key 吗？ | 不一定，读复制或本地缓存；写热点分桶 |
+| Pipeline 等于事务吗？ | 不等于，只减少网络往返 |
+| Write-behind 可以用于支付吗？ | 普通易失缓存不适合；必须有可靠持久化和幂等协议 |
+
+最终记忆：先问缓存什么、允许多旧、谁负责加载、谁负责失效；再问容量、路由、热点、故障和恢复。缓存的价值是减少重复工作，而不是把正确性问题藏起来。
