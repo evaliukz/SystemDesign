@@ -12,32 +12,20 @@
 
 真正考的是：
 
-```text
-普通 CRUD Chat
-      ↓
-长时间 LLM inference
-      ↓
-必须 Streaming
-      ↓
-Streaming connection 会断
-      ↓
-需要 resumable stream
-      ↓
-GPU 是稀缺资源
-      ↓
-需要 Queue + Admission Control + Scheduling
-      ↓
-GPU 单请求效率低
-      ↓
-Continuous Batching
-      ↓
-多租户抢同一 GPU pool
-      ↓
-Fairness + Tier Priority + Token Budget
-      ↓
-Conversation 越聊越长
-      ↓
-Prefix Cache + Summarization
+```mermaid
+flowchart TD
+    A[Ordinary CRUD Chat] --> B[Long-running LLM inference]
+    B --> C[Streaming required]
+    C --> D[Streaming connection can fail]
+    D --> E[Resumable stream]
+    E --> F[GPU is scarce]
+    F --> G[Queue + Admission Control + Scheduling]
+    G --> H[Low single-request GPU efficiency]
+    H --> I[Continuous Batching]
+    I --> J[Multi-tenant contention for GPU pool]
+    J --> K[Fairness + Tier Priority + Token Budget]
+    K --> L[Conversation grows]
+    L --> M[Prefix Cache + Summarization]
 ```
 
 **面试官真正要观察的不是 candidate 能不能画出这些 box，而是他能不能不断回答：**
@@ -47,6 +35,21 @@ Prefix Cache + Summarization
 3. 新组件解决的到底是哪一个 failure mode / bottleneck？
 4. 新组件又带来了什么 trade-off？
 5. 系统 overload 时怎么办？
+
+## 初学者先掌握的组件地图
+
+| 组件 / 术语 | 用大白话解释 | 在本题里的作用 |
+|---|---|---|
+| Chat Service | 接收用户请求、读取聊天记录的普通后端服务 | 组装 prompt、创建 Run、把 token 转给浏览器 |
+| Inference Service / GPU Worker | 实际运行模型的昂贵计算服务 | 生成回答；GPU 容量有限 |
+| Message | 已经属于聊天记录的一条内容 | 保存 user 或 assistant 的文字 |
+| Run | 一次“生成回答”的任务及其状态 | 追踪排队、生成、完成、失败或取消 |
+| SSE | 浏览器通过一个保持打开的 HTTP 连接接收服务端事件 | 把新生成的文字持续推给用户 |
+| Redis Stream | 带序号、可短暂回看的 token 日志 | 连接断开后从上次读到的位置继续 |
+| Admission control | 系统太忙时决定排队、降级或拒绝新请求 | 避免队列无限增长和等待时间失控 |
+| Prefix / KV cache | 重用模型已经计算过的相同 prompt 前缀 | 减少重复计算；不是永久记忆，也不扩大上下文窗口 |
+
+先用一句简单链路建立整体直觉：**用户发消息 → Chat Service 保存消息并创建 Run → GPU 生成 token → Stream 暂存 token → SSE 推给浏览器 → 完整回答写回数据库。**后文逐步解释为什么这条链路需要排队、恢复和公平调度。
 
 ---
 
@@ -106,12 +109,9 @@ Fair allocation across Free / Plus / Pro
 
 用户：
 
-```text
-点击 Send
-   ↓
-……
-   ↓
-看到第一个 token
+```mermaid
+flowchart LR
+    A[Click Send] --> B[Wait] --> C[See first token]
 ```
 
 这段时间就是 TTFT。
@@ -122,19 +122,18 @@ Fair allocation across Free / Plus / Pro
 
 ### System A
 
-```text
-0 sec    send
-20 sec   整个答案突然出现
+```mermaid
+flowchart LR
+    A[0 sec: Send] --> B[20 sec: Entire answer appears]
 ```
 
 ### System B
 
-```text
-0 sec    send
-0.5 sec  第一个 token
-1 sec    开始看到文字
-...
-20 sec   generation complete
+```mermaid
+flowchart LR
+    A[0 sec: Send] --> B[0.5 sec: First token]
+    B --> C[1 sec: Text appears] --> D[...]
+    D --> E[20 sec: Generation complete]
 ```
 
 虽然 total completion time 都是 20 秒，但 B 的 UX 完全不同。
@@ -218,16 +217,16 @@ GET /chats?cursor=...
 GET /chats/{chatId}/messages?cursor=...
 ```
 
-为什么 cursor pagination？
+为什么用 cursor pagination（游标分页）？
 
 因为：
 
 ```text
-heavy user → thousands of chats
-long conversation → thousands of messages
+重度用户 → 可能有几千个 chats
+很长的 conversation → 可能有几千条 messages
 ```
 
-不要一次全部返回。
+不要一次全部返回。可以先返回最近的 20 条，并把最后一条的时间和 ID 作为 cursor；下一页从这个位置继续读取。比起页码分页，游标在新聊天插入列表时更不容易出现重复或漏项。
 
 一个小 security signal： userId 应来自 authenticated identity/session，而不是信任 request body 里的 userId。
 
@@ -237,20 +236,11 @@ long conversation → thousands of messages
 
 # 4. Naive HLD：先设计一个会工作的版本
 
-```text
-Web Client
-    |
-    v
-API Gateway
-    |
-    v
-Chat Service
-   /       \
-  v         v
-Postgres   Inference Service
-               |
-               v
-              GPU
+```mermaid
+flowchart TD
+    A[Web Client] --> B[API Gateway] --> C[Chat Service]
+    C --> D[(Postgres)]
+    C --> E[Inference Service] --> F[GPU]
 ```
 
 职责：
@@ -294,15 +284,13 @@ Assistant: Redis 是一种……
 
 所以数据库里可以有：
 
-Postgres
-│
-├── users
-│
-├── chats
-│
-├── messages
-│
-└── runs
+```mermaid
+flowchart TD
+    DB[(Postgres)] --> Users[users]
+    DB --> Chats[chats]
+    DB --> Messages[messages]
+    DB --> Runs[runs]
+```
 
 例如 chats：
 
@@ -358,27 +346,27 @@ Inference tier = expensive GPU-bound tier
 
 # 5. Functional Requirements
 
-## Requirement 1: Users should be able to send a prompt and receive an AI-generated response
+## Requirement 1: 用户可以发送 prompt 并收到 AI-generated response
 
 <img width="1275" height="536" alt="image" src="https://github.com/user-attachments/assets/40bc9833-964d-49dd-a669-2668f1bf7d10" />
 
-The user types a prompt, and the client sends a POST request to /chats/{chatId}/messages.
+用户输入 prompt 后，客户端向 `/chats/{chatId}/messages` 发送 POST 请求。
 
-The API Gateway authenticates the request and forwards it to the Chat Service.
+API Gateway 验证用户身份（authenticate），再把请求转发给 Chat Service。
 
-The Chat Service writes the user's message to the messages table.
+Chat Service 先将用户消息写入 `messages` 表。
 
-The Chat Service makes a synchronous call to the Inference Service, which runs the prompt through the model and returns the full completion once it's done.
+接着 Chat Service 同步调用 Inference Service；Inference Service 把 prompt 输入模型，等完整回答生成后再返回。
 
-The Chat Service writes the assistant message back to the messages table and returns it to the client.
+Chat Service 把 assistant 的回答写回 `messages` 表，再将回答返回给客户端。
 
-Functional requirements 满足了。但是现在 interviewer 应该问： “What is wrong with this design?”
+这个简单设计满足了功能需求，但面试官应该继续问：“这个设计有什么问题？”
 
 至少两个问题：
 
 ```text
-Problem 1: no streaming → terrible TTFT
-Problem 2: Chat Service directly sends work to GPU → no admission control / scheduling
+问题 1：没有 streaming → 用户要等完整答案，TTFT 很差
+问题 2：Chat Service 直接把工作交给 GPU → 没有 admission control / scheduling
 ```
 这就是整个后半场的入口。
 
@@ -392,8 +380,18 @@ Problem 2: Chat Service directly sends work to GPU → no admission control / sc
 不需要引入新的服务，可以直接利用现有的 Postgres chats/messages 表 + Chat Service。对于历史记录，提供 GET /chats 获取用户的聊天列表，并按照最近活跃时间排序，通过 cursor pagination 支持 sidebar 分页加载；
 提供 GET /chats/{chatId}/messages 获取某个 conversation 的历史消息，同样使用 cursor pagination，避免一次加载一个超长 conversation 的所有消息。
 
-对于上下文延续，当用户在已有 chatId 中发送新消息时，Chat Service 从 Postgres 查询该 chat 的历史 messages → 按创建时间排序 → 保留 user/assistant role 拼接历史消息和新的 user message 
-→ 将完整 prompt 发送给 Inference Service → 得到模型回复 → 把新的 assistant message 写回 messages 表。
+对于上下文延续，当用户在已有 chatId 中发送新消息时：
+
+```mermaid
+flowchart LR
+    A[Fetch chat history from Postgres] --> B[Sort by creation time]
+    B --> C[Combine user / assistant history with new user message]
+    C --> D[Send complete prompt to Inference Service]
+    D --> E[Receive model response]
+    E --> F[Write assistant message to messages table]
+```
+
+Chat Service 从 Postgres 查询该 chat 的历史 messages，按创建时间排序，保留 user/assistant role 并与新的 user message 拼接，然后发送完整 prompt 给 Inference Service，得到回复后把 assistant message 写回 messages 表。
 因此模型本身实际上并没有永久“记忆”，而是系统在每一次 inference 前重新把历史 conversation 放进 prompt，从而让模型表现得像记得之前的内容。
 这是最简单可行的设计，但存在两个明显问题：
 ① Context Window： conversation 足够长后，完整历史会超过模型最大上下文长度；
@@ -408,37 +406,21 @@ Problem 2: Chat Service directly sends work to GPU → no admission control / sc
 
 # Deep Dive #1：Token Streaming
 
-Streaming LLM tokens is a textbook realtime updates problem. 
-The browser needs a live push channel from the server. 
-The backend needs a way to get each token from the worker that generated it over to the server holding the user's connection.
-The same transport options (long-polling, SSE, WebSockets) and the same backend fanout show up in live comments, collaborative editing, and live dashboards.
+LLM token streaming 本质上是一个实时更新（realtime updates）问题：浏览器需要一条能持续接收服务端数据的连接；后端也要把 GPU worker 生成的每个 token 传给当前持有用户连接的服务实例。长轮询（long-polling）、SSE、WebSocket 以及后端 fanout 等模式，也会出现在实时评论、协作编辑和实时 dashboard 中。
 
 
 ## 6.1. 为什么 polling 不好
 
 Polling 的本质是：Client 主动、周期性地向 Server 发请求。
 
-```text
-
-Client                         Server
-  |                              |
-  | ------ GET /status --------> |   Client 发起 polling request
-  | <------- response ---------- |   Server 立即返回当前状态
-  |                              |
-  |       wait 2 seconds         |
-  |                              |
-  | ------ GET /status --------> |
-  | <------- response ---------- |
-  |                              |
-  |       wait 2 seconds         |
-  |                              |
-  | ------ GET /status --------> |
-  | <------- response ---------- |
-
-可以简化成：
-
-Client  ==================>  Server
-        client → server
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    loop Every 2 seconds
+        Client->>Server: GET /status
+        Server-->>Client: Current status
+    end
 ```
 
 最笨的方法：
@@ -482,26 +464,17 @@ next poll at t=300ms
 
 WebSocket 本质是：Client 和 Server 建立一个长期保持的双向连接（persistent, bidirectional connection）。连接建立后，双方都可以随时主动发消息，不需要 Client 不断 polling。
 
-```text
-
-Client                              Server
-   |                                   |
-   | ---- HTTP Upgrade Request ------> |
-   | <--- 101 Switching Protocols ---- |
-   |                                   |
-   | ===== WebSocket Connection ====== |
-   |                                   |
-   | -------- message ---------------->|
-   | <--------------- message -------- |
-   | <--------------- message -------- |
-   | -------- message ---------------->|
-   |                                   |
-   | ===== connection stays open ===== |
-
-简化成：
-
-Client <================> Server
-       bidirectional
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    Client->>Server: HTTP Upgrade Request
+    Server-->>Client: 101 Switching Protocols
+    Note over Client,Server: Persistent bidirectional WebSocket connection
+    Client->>Server: Message
+    Server-->>Client: Message
+    Server-->>Client: Message
+    Client->>Server: Message
 ```
 
 适合：
@@ -533,30 +506,28 @@ Server-Sent Events（SSE） 本质是：Client 建立一个长期 HTTP 连接，
 
 和 WebSocket 最大区别：SSE 主要是单向 Server → Client，而 WebSocket 是双向通信。
 
-```text
-
-Client                              Server
-   |                                   |
-   | ---- GET /events ---------------> |
-   |                                   |
-   | <--------- event/data ----------- |
-   | <--------- event/data ----------- |
-   | <--------- event/data ----------- |
-   |                                   |
-   | ===== HTTP connection stays open =|
-
-Client <================ Server
-       server → client
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    Client->>Server: GET /events
+    Note over Client,Server: HTTP connection stays open
+    Server-->>Client: event / data
+    Server-->>Client: event / data
+    Server-->>Client: event / data
 ```
 
 Server-Sent Events 是 one-way server push。
 
 这恰好符合 generation：
 
-```text
-Prompt: POST request
-Tokens: server → client stream
-Cancel: another POST request
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server
+    Client->>Server: Prompt POST request
+    Server-->>Client: Stream tokens
+    Client->>Server: Cancel POST request
 ```
 
 所以 candidate 说：“I’d use SSE because generation traffic is predominantly server-to-client.” 这是很好的 reasoning。
@@ -577,47 +548,23 @@ we want one unified channel
 
 ## 简要比较三种模式：
 
-```text
-Polling:
-Client ---- HTTP Request ----> Server
-Client <--- HTTP Response ---- Server
-       重复很多次
-
-
-SSE:
-Client ---- HTTP Request ----> Server
-Client <===================== Server
-        HTTP 长连接
-        Server 持续 push
-
-
-WebSocket:
-Client ---- HTTP Upgrade ----> Server
-Client <--- 101 Upgrade ------ Server
-
-Client <=====================> Server
-        WebSocket Protocol
-        双向长连接
+```mermaid
+flowchart TD
+    A{Transport}
+    A --> B[Polling: repeated HTTP request / response]
+    A --> C[SSE: long-lived HTTP connection; server push]
+    A --> D[WebSocket: HTTP Upgrade; bidirectional connection]
 ```
 
 Polling = repeated HTTP requests；SSE = long-lived HTTP connection；WebSocket = starts with HTTP handshake, then upgrades to the WebSocket protocol.
 
 HTTP 和 WebSocket 是不同的应用层通信协议。
 
-```text
-HTTP:
-Client -------- request -------> Server
-Client <------- response ------- Server
-
-典型模式：request → response
-
-
-WebSocket:
-Client <=======================> Server
-        persistent connection
-        双方随时发 message
-
-典型模式：bidirectional communication
+```mermaid
+flowchart TD
+    A{Protocol}
+    A --> B[HTTP<br/>Request → Response]
+    A --> C[WebSocket<br/>Persistent connection<br/>Bidirectional communication]
 ```
 不过它们有关系：WebSocket 通常先通过 HTTP 建立连接并请求 Upgrade，然后切换成 WebSocket protocol。
 
@@ -627,22 +574,16 @@ Client <=======================> Server
 
 外部：
 
-```text
-Chat Service
-      |
-     SSE
-      |
- Browser
+```mermaid
+flowchart TD
+    A[Chat Service] -->|SSE| B[Browser]
 ```
 
 内部：
 
-```text
-GPU Worker
-    |
-server-streaming gRPC
-    |
-Chat Service
+```mermaid
+flowchart TD
+    A[GPU Worker] -->|Server-streaming gRPC| B[Chat Service]
 ```
 
 这里的 gRPC 可以先理解成：**gRPC = 后端服务之间通信的一种 RPC 框架。它通常使用 HTTP/2 + Protocol Buffers，而且天然支持 streaming。**
@@ -651,23 +592,20 @@ Chat Service
 
 先看整个链路, 模型生成一个回答的时候，实际上有两段连接：
 
-```text
-Browser              Chat Service              Inference Service
-   |                      |                           |
-   |                      | ---- gRPC request ------> |
-   |                      |                           |
-   |                      | <==== token = "The" ===== |
-   | <==== SSE "The" ==== |                           |
-   |                      | <==== token = "answer" == |
-   | <==== SSE "answer" = |                           |
-   |                      | <==== token = "is" ====== |
-   | <==== SSE "is" ===== |                           |
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Chat as Chat Service
+    participant Inference as Inference Service
+    Chat->>Inference: gRPC request
+    Inference-->>Chat: token "The"
+    Chat-->>Browser: SSE "The"
+    Inference-->>Chat: token "answer"
+    Chat-->>Browser: SSE "answer"
+    Inference-->>Chat: token "is"
+    Chat-->>Browser: SSE "is"
 ```
-所以：
-
-Inference Service =====gRPC=====> Chat Service =====SSE=====> Browser
-
-这里 gRPC 用于后端内部通信，SSE 用于 Chat Service → Browser。
+所以 gRPC 用于后端内部通信，SSE 用于 Chat Service → Browser。
 
 ### gRPC 到底是什么？RPC = Remote Procedure Call。
 
@@ -698,7 +636,10 @@ service InferenceService {
 
 WebSocket 当然也能 streaming：
 
-Chat Service <=============> Inference Service
+```mermaid
+flowchart LR
+    Chat[Chat Service] <--> Inference[Inference Service]
+```
 
 但这里并不需要真正的双向聊天。
 
@@ -725,18 +666,13 @@ Message
 但用户发送问题之后，assistant answer 并不是马上存在的。
 
 中间可能经历：
-```text
-User sends message
-       ↓
-waiting in queue
-       ↓
-model starts inference
-       ↓
-token token token...
-       ↓
-      ???
-   /   |    \
-done failed cancelled
+```mermaid
+stateDiagram-v2
+    [*] --> Queued: User sends message
+    Queued --> Streaming: Model starts inference
+    Streaming --> Done
+    Streaming --> Failed
+    Streaming --> Cancelled
 ```
 
 比如模型生成到一半："The capital of France is..."
@@ -749,26 +685,24 @@ done failed cancelled
 
 ### Run 有自己的 lifecycle
 
-```text
-Run
- ├── runId
- ├── chatId
- ├── messageId
- ├── status
- ├── model
- ├── inputTokens
- └── outputTokens
+```mermaid
+flowchart TD
+    Run[Run] --> A[runId]
+    Run --> B[chatId]
+    Run --> C[messageId]
+    Run --> D[status]
+    Run --> E[model]
+    Run --> F[inputTokens]
+    Run --> G[outputTokens]
 ```
 
-```text
-其中 status：
-queued
-   ↓
-streaming
-   ↓
- ┌───────────────┐
- ↓       ↓       ↓
-done   failed  cancelled
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> streaming
+    streaming --> done
+    streaming --> failed
+    streaming --> cancelled
 ```
 
 
@@ -783,15 +717,11 @@ inputTokens = 1200
 outputTokens = 350 
 ```
 
-```text
-User Message
-     |
-     +---- Run #1 → failed
-     |
-     +---- Run #2 → done
-                       |
-                       ↓
-               Assistant Message
+```mermaid
+flowchart TD
+    U[User Message] --> R1[Run #1: failed]
+    U --> R2[Run #2: done]
+    R2 --> A[Assistant Message]
 ```
 
 核心 distinction：
@@ -817,20 +747,15 @@ POST /messages
 
 第一步：创建任务
 
-```http
-Client
-   |
-   | POST /chats/123/messages
-   | {"content": "Explain WebSocket"}
-   v
-Chat Service
-   |
-   | save user message
-   | create Run
-   v
-Postgres
-
-Client <--- { runId: "run_789" }
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Chat as Chat Service
+    participant DB as Postgres
+    Client->>Chat: POST /chats/123/messages
+    Note right of Client: {"content": "Explain WebSocket"}
+    Chat->>DB: Save user message; create Run
+    Chat-->>Client: { runId: "run_789" }
 ```
 POST /chats/{chatId}/messages → 生成了一个run就create了一个{ runId } 立即返回{
   "runId": "run_789"
@@ -869,19 +794,15 @@ Create work ≠ Observe work
 找到：run_789，然后取消对应 inference。
 
 Retry：Run #789 → failed
-```text
-Retry
-   ↓
-Run #790 → queued
+```mermaid
+flowchart LR
+    A[Retry] --> B[Run #790: queued]
 ```
 
 Queue：
-```text
-run_790
-   ↓
-Queue
-   ↓
-Worker
+```mermaid
+flowchart TD
+    A[run_790] --> B[Queue] --> C[Worker]
 ```
 
 Billing：
@@ -901,24 +822,14 @@ model        = GPT-X
 
 现在：
 
-```text
-GPU Worker
-   |
- gRPC
-   |
-Chat Service A
-   |
- SSE
-   |
-Client
+```mermaid
+flowchart TD
+    A[GPU Worker] -->|gRPC stream| B[Chat Service A]
+    B -->|SSE| C[Client]
 ```
-这个可以工作，但是one fixed server sits between this user and the model for the full 30 seconds. 
-The Chat Service instance holding the SSE connection is also the one holding the gRPC stream from the worker, 
-so one specific instance has to sit in the middle for the entire generation. 
-Our Chat Service tier is stateless, horizontally scaled behind a load balancer, and redeployed all day long, which makes that instance disappearing mid-generation routine.
-What we want is to separate the worker producing tokens from the Chat Service instance delivering them. 
-The worker shouldn't need to know which instance is holding the user's connection, 
-and when a client reconnects and lands on a different instance, that instance should be able to pick up the same run where the last one left off.
+这个直连方案能工作，但生成的完整 30 秒内，同一个 Chat Service 实例必须同时维持浏览器的 SSE 连接和 GPU worker 的 gRPC stream。Chat Service 虽然是无状态（stateless）且由 load balancer 横向扩展的服务，但它会持续部署、扩缩容，因此生成期间实例消失并不罕见。
+
+更稳妥的做法是把“生成 token 的 worker”和“向用户连接发送 token 的 Chat Service”解耦（decouple）。Worker 不必知道哪个 Chat Service 实例持有浏览器连接；用户重连后即使落到另一个实例，新实例也能从同一个 Run 的进度接着读取。
 
 如果 Chat Service A deploy/crash：GPU continues generating BUT client connection disappears
 
@@ -932,20 +843,11 @@ Client reconnect 可能被 LB 发到：Chat Service B，B 不知道刚才的 tok
 
 变成：
 
-```text
-GPU Worker
-     |
- publish token
-     v
-Redis Pub/Sub
-     |
- subscribe
-     v
-Chat Service
-     |
-    SSE
-     v
-Client
+```mermaid
+flowchart TD
+    A[GPU Worker] -->|Publish token| B[Redis Pub/Sub]
+    B -->|Subscribe| C[Chat Service]
+    C -->|SSE| D[Client]
 ```
 
 channel：run:{runId}
@@ -963,21 +865,17 @@ Chat Service 不关心哪个 GPU worker
 
 假设：
 
-```text
-token 1
-token 2
-token 3
-
-Chat Service crashes
-
-token 4   ← nobody subscribed
-token 5   ← nobody subscribed
-token 6   ← nobody subscribed
-
-new Chat Service subscribes
-
-token 7
-token 8
+```mermaid
+sequenceDiagram
+    participant Worker as GPU Worker
+    participant PubSub as Redis Pub/Sub
+    participant Chat as Chat Service
+    Worker->>PubSub: token 1, 2, 3
+    Chat->>PubSub: Subscribe
+    Note over Chat: Chat Service crashes
+    Worker->>PubSub: token 4, 5, 6 (nobody subscribed)
+    Chat->>PubSub: New Chat Service subscribes
+    Worker->>PubSub: token 7, 8
 ```
 
 用户看到：1 2 3 7 8，4–6 永久消失。
@@ -1016,20 +914,11 @@ XREAD from lastSeenId
 
 于是：
 
-```text
-Worker
-   |
-  XADD
-   v
-Redis Stream
-   |
- XREAD
-   v
-Chat Service
-   |
-  SSE
-   v
-Client
+```mermaid
+flowchart TD
+    A[Worker] -->|XADD| B[Redis Stream]
+    B -->|XREAD| C[Chat Service]
+    C -->|SSE| D[Client]
 ```
 
 Client/Chat Service 记住：last seen sequence / stream ID
@@ -1067,10 +956,9 @@ Postgres = durable conversation state
 
 generation 完成后：
 
-```text
-complete assistant message
-        ↓
-     Postgres
+```mermaid
+flowchart TD
+    A[Complete assistant message] --> B[(Postgres)]
 ```
 
 Redis stream：
@@ -1138,36 +1026,27 @@ o
 
 <img width="1264" height="593" alt="image" src="https://github.com/user-attachments/assets/5f788b38-2f10-487f-adb8-ed0e60f71904" />
 
-```text
-Client
-   |
- POST prompt
-   v
-Chat Service
-   |
- create Message + Run
-   |
- return runId
-   v
-Client
-   |
- GET /runs/{id}/stream (SSE)
-   v
-Any Chat Service instance
-   |
- XREAD
-   v
-Redis Stream <---- XADD ---- GPU Worker
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Chat as Chat Service
+    participant Stream as Redis Stream
+    participant GPU as GPU Worker
+    Client->>Chat: POST prompt
+    Chat->>Chat: Create Message + Run
+    Chat-->>Client: Return runId
+    Client->>Chat: GET /runs/{id}/stream (SSE)
+    GPU->>Stream: XADD token delta
+    Chat->>Stream: XREAD
+    Stream-->>Chat: Token deltas
+    Chat-->>Client: SSE stream
 ```
 
 最终：
 
-```text
-GPU Worker
-    |
-complete assistant message
-    v
-Postgres
+```mermaid
+flowchart TD
+    A[GPU Worker completes assistant message] --> B[(Postgres)]
 ```
 
 ---
@@ -1184,14 +1063,9 @@ GPU 不像普通 CPU web tier 可以瞬间 autoscale。
 
 Worker Queue = 在流量很快的前端和处理速度有限的 GPU 之间放一个“等候区”；请求先排队，GPU 有空再主动来拿。
 
-```text
-Chat Service
-    |
-    v
-Request Queue
-    |
-    v
-GPU Worker Pool
+```mermaid
+flowchart TD
+    A[Chat Service] --> B[Request Queue] --> C[GPU Worker Pool]
 ```
 
 它解决的是：
@@ -1212,12 +1086,12 @@ queue 只是把 failure 从：server overload变成：unbounded waiting
 
 所以必须有：
 
-```text
-Admission Control
-Backpressure
-Queue bound
-Timeout / rejection
-Capacity-aware scheduling
+```mermaid
+flowchart TD
+    A[Admission Control] --> B[Backpressure]
+    B --> C[Bounded Queue]
+    C --> D[Timeout / rejection]
+    C --> E[Capacity-aware scheduling]
 ```
 
 Senior candidate 应该意识到：**A queue handles bursts, not permanent capacity shortage.** 这是一个非常重要的 grading point。
@@ -1234,21 +1108,13 @@ Queue 可能无限增长 → 用 Backpressure / Admission Control**
 GPU 非常擅长并行计算。如果一次只让它给 Request A 生成一个 token：很多 GPU 计算能力其实没有被充分利用。
 
 所以更好的办法是：
-```text
-GPU Batch
-
-Request A
-Request B
-Request C
-Request D
-
-一次 forward pass：
-
-             ONE forward pass
-                    ↓
-        ┌───────────┼───────────┐
-        ↓           ↓           ↓
-A → token 42   B → token 17   C → token 91   D → token 8
+```mermaid
+flowchart TD
+    A[Requests A · B · C · D] --> B[One GPU forward pass]
+    B --> C[A → token 42]
+    B --> D[B → token 17]
+    B --> E[C → token 91]
+    B --> F[D → token 8]
 ```
 
 也就是说：一次模型计算，同时让很多用户的回答各往前生成一个 token。这就是 batching。
@@ -1284,11 +1150,13 @@ GPU utilization
 
 决定：
 
-```text
-accept
-queue
-degrade
-reject 429/503
+```mermaid
+flowchart TD
+    A{Admission decision}
+    A --> B[Accept]
+    A --> C[Queue]
+    A --> D[Degrade]
+    A --> E[Reject: 429 / 503]
 ```
 
 这叫： **load shedding / admission control**
@@ -1418,10 +1286,11 @@ User B: 1 short question
 
 例如：
 
-```text
-Free → 1 active run
-Plus → 5
-Pro → 20
+```mermaid
+flowchart LR
+    A[Free] --> B[1 active run]
+    C[Plus] --> D[5 active runs]
+    E[Pro] --> F[20 active runs]
 ```
 
 Redis：active_runs:{userId}
@@ -1568,17 +1437,13 @@ Scheduling = 接下来的 GPU capacity 分给谁
 | 常见依据 | server load、round robin、健康状态 | user/API key/IP 的 QPS、quota |
 | 超限结果 | 换一台 server                   | `429 Too Many Requests`     |
 
-```text
-                  Rate Limiter
-                       |
-Users -------> 请求能不能进？
-                       |
-                    allowed
-                       ↓
-                 Load Balancer
-                 /     |      \
-                ↓      ↓       ↓
-             Server1 Server2 Server3
+```mermaid
+flowchart TD
+    A[Users] --> B[Rate Limiter: can request enter?]
+    B -->|Allowed| C[Load Balancer]
+    C --> D[Server 1]
+    C --> E[Server 2]
+    C --> F[Server 3]
 ```
 ---
 
@@ -1669,11 +1534,9 @@ LLM 处理 token 后会产生 attention 的 intermediate state：KV cache
 
 所以：
 
-```text
-prefix caching
-→ lower prefill compute
-→ lower latency
-→ lower cost
+```mermaid
+flowchart LR
+    A[Prefix caching] --> B[Lower prefill compute] --> C[Lower latency] --> D[Lower cost]
 ```
 
 Prefix cache 最大的限制,不是无限 memory。
@@ -1690,8 +1553,9 @@ batch working state
 
 用户隔一天回来：
 
-```text
-cache cold → rebuild
+```mermaid
+flowchart LR
+    A[Cache cold] --> B[Rebuild prefix cache]
 ```
 
 因此它是：performance optimization
@@ -1705,21 +1569,12 @@ cache cold → rebuild
 
 既然：
 
-```text
-Worker A already has Chat 123 prefix cached
+```mermaid
+flowchart LR
+    A[Chat 123 prefix cached on Worker A] --> B[Route next turn to Worker A]
 ```
 
-下一 turn 最好：
-
-```text
-Chat 123 → Worker A
-```
-
-而不是：
-
-```text
-→ Worker B
-```
+下一 turn 最好路由到 Worker A，而不是冷缓存的 Worker B。
 
 这叫：
 
@@ -1775,9 +1630,10 @@ New prompt
 
 因此：
 
-```text
-old history → compressed
-recent history → exact
+```mermaid
+flowchart LR
+    A[Old history] --> B[Compressed summary]
+    C[Recent history] --> D[Exact text]
 ```
 
 这是：
@@ -1879,50 +1735,19 @@ fetch final Message from Postgres
 
 # Final Architecture
 
-```text
-                         +----------------------+
-                         |      PostgreSQL      |
-                         | Chat / Message / Run |
-                         +----------+-----------+
-                                    ^
-                                    |
-                                    |
-+---------+       +-------------+   |
-| Browser |------>| API Gateway |---+
-+----+----+       +------+------+   
-     |                   |
-     | POST prompt       v
-     |            +-------------+
-     |            | Chat Service|
-     |            |  stateless  |
-     |            +------+------+ 
-     |                   |
-     |                   | admission / quota
-     |                   v
-     |            +------------------+
-     |            | Tier-aware Queue |
-     |            +--------+---------+
-     |                     |
-     |                     v
-     |             +---------------+
-     |             | GPU Scheduler |
-     |             +-------+-------+
-     |                     |
-     |          +----------+----------+
-     |          |                     |
-     |          v                     v
-     |      +-------+             +-------+
-     |      | GPU A |             | GPU B |
-     |      +---+---+             +---+---+
-     |          |                     |
-     |          +----------+----------+
-     |                     |
-     |                  XADD token deltas
-     |                     v
-     |              +--------------+
-     +-- SSE <------+ Redis Stream |
-                    | run:{runId}  |
-                    +--------------+
+```mermaid
+flowchart TD
+    Browser[Browser] --> Gateway[API Gateway]
+    Gateway --> Chat[Chat Service<br/>stateless]
+    Chat --> DB[(PostgreSQL<br/>Chat / Message / Run)]
+    Chat -->|Admission / quota| Queue[Tier-aware Queue]
+    Queue --> Scheduler[GPU Scheduler]
+    Scheduler --> GPUA[GPU A]
+    Scheduler --> GPUB[GPU B]
+    GPUA -->|XADD token deltas| Stream[Redis Stream<br/>run:{runId}]
+    GPUB -->|XADD token deltas| Stream
+    Stream -->|SSE| Browser
+    Chat -->|Persist final conversation state| DB
 ```
 
 GPU serving layer：
@@ -1961,139 +1786,32 @@ resume sequence
 “Explain consistent hashing”
 ```
 
-## Step 1
-
-```text
-POST /chats/123/messages
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Chat as Chat Service
+    participant DB as Postgres
+    participant Queue as Priority Queue
+    participant GPU as GPU Scheduler / Worker
+    participant Stream as Redis Stream
+    Client->>Chat: POST /chats/123/messages
+    Chat->>DB: Save User Message; load summary, recent turns, system prompt
+    Chat->>Chat: Assemble prompt; tokenize and count input tokens
+    Chat->>Chat: Check user quota, concurrency, tier, system capacity
+    Chat->>DB: Create Run 987 (QUEUED)
+    Chat-->>Client: {"runId": 987}
+    Client->>Chat: GET /runs/987/stream (SSE)
+    Chat->>Queue: Enqueue generation request
+    Queue->>GPU: Select worker; possibly favor warm prefix
+    GPU->>GPU: Join continuous batch; generate "Consistent"
+    GPU->>Stream: XADD run:987 token=Consistent
+    Chat->>Stream: XREAD
+    Stream-->>Chat: Token delta
+    Chat-->>Client: SSE token
+    GPU->>DB: Persist complete Assistant Message; Run.status = DONE
+    GPU->>DB: Record input/output tokens; refund unused reservation
+    Note over Stream: TTL expires; stream is cleaned up
 ```
-
-Chat Service：
-
-```text
-save User Message
-```
-
-## Step 2
-
-load：
-
-```text
-summary
-recent turns
-system prompt
-```
-
-assemble prompt。
-
-## Step 3
-
-tokenize / calculate input token count。
-
-## Step 4
-
-check：
-
-```text
-user quota
-concurrency
-tier
-system capacity
-```
-
-## Step 5
-
-create：
-
-```text
-Run 987
-status = QUEUED
-```
-
-return：
-
-```json
-{"runId": 987}
-```
-
-## Step 6
-
-Client：
-
-```text
-GET /runs/987/stream
-```
-
-SSE established。
-
-## Step 7
-
-generation request：
-
-```text
-→ priority queue
-```
-
-## Step 8
-
-GPU scheduler：
-
-```text
-select worker
-possibly favor warm prefix
-```
-
-## Step 9
-
-worker 加入 continuous batch。
-
-## Step 10
-
-model generates token：
-
-```text
-"Consistent"
-```
-
-worker：
-
-```text
-XADD run:987 token=Consistent
-```
-
-## Step 11
-
-Chat Service：
-
-```text
-XREAD
-```
-
-然后：
-
-```text
-SSE → Browser
-```
-
-## Step 12
-
-generation 完成：
-
-```text
-persist complete Assistant Message
-Run.status = DONE
-record input/output tokens
-refund unused token reservation
-```
-
-## Step 13
-
-Redis Stream：
-
-```text
-TTL expires
-```
-
-清理。
 
 ---
 
@@ -2183,14 +1901,11 @@ GPU2 idle but cold
 
 选择：
 
-```text
-wait GPU1
-→ better cache reuse
-→ worse TTFT
-
-route GPU2
-→ worse compute cost
-→ better TTFT
+```mermaid
+flowchart TD
+    A{GPU1 has warm cache but is busy}
+    A -->|Wait for GPU1| B[Better cache reuse; worse TTFT]
+    A -->|Route to cold GPU2| C[Worse compute cost; better TTFT]
 ```
 
 真正成熟的 candidate 会讨论这种 trade-off，而不是说：
@@ -2795,63 +2510,32 @@ prefix caching + summary
 
 # 64. 最后的“一张图记整题”
 
-```text
-                          ┌──────────────┐
-                          │   Postgres   │
-                          │ Chat/Msg/Run │
-                          └──────▲───────┘
-                                 │
-User                             │ final state
- │                               │
- │ POST prompt                   │
- ▼                               │
-Gateway → Chat Service ──────────┘
-             │
-             │ quota / admission
-             ▼
-      Tier-aware Queue
-             │
-             ▼
-        GPU Scheduler
-             │
-      ┌──────┴──────┐
-      ▼             ▼
-   GPU Worker    GPU Worker
-   continuous    continuous
-    batching      batching
-      │
-      │ token delta
-      ▼
- Redis Stream run:{id}
-      │
-      │ XREAD / resume
-      ▼
- Chat Service instance
-      │
-      │ SSE
-      ▼
-    Browser
+```mermaid
+flowchart TD
+    User[User] -->|POST prompt| Gateway[Gateway]
+    Gateway --> Chat[Chat Service]
+    Chat -->|Persist final state| DB[(Postgres<br/>Chat / Message / Run)]
+    Chat -->|Quota / admission| Queue[Tier-aware Queue]
+    Queue --> Scheduler[GPU Scheduler]
+    Scheduler --> GPU1[GPU Worker<br/>continuous batching]
+    Scheduler --> GPU2[GPU Worker<br/>continuous batching]
+    GPU1 -->|Token delta| Stream[Redis Stream run:{id}]
+    GPU2 -->|Token delta| Stream
+    Stream -->|XREAD / resume| Delivery[Chat Service instance]
+    Delivery -->|SSE| Browser[Browser]
+    Delivery -->|Persist final state| DB
 ```
 
 Conversation side：
 
-```text
-Old History
-    │
-    ├── Rolling Summary
-    │
-Recent Turns
-    │
-    ├── exact text
-    │
-New Prompt
-    │
-    ▼
-Prompt
-    │
-    ├── Prefix/KV Cache
-    ▼
-Inference
+```mermaid
+flowchart TD
+    A[Old History] --> B[Rolling Summary]
+    C[Recent Turns] --> D[Exact text]
+    B --> E[Prompt]
+    D --> E
+    F[New Prompt] --> E
+    E --> G[Prefix / KV Cache] --> H[Inference]
 ```
 
 ---
@@ -2862,22 +2546,15 @@ Inference
 
 真正的问题链条是：
 
-```text
-Can it work?
-      ↓
-Can it stream?
-      ↓
-Can streaming survive failures?
-      ↓
-Can scarce GPU capacity absorb bursts?
-      ↓
-What happens under sustained overload?
-      ↓
-Can GPU utilization stay high?
-      ↓
-Can tenants share it fairly?
-      ↓
-Can long conversations remain affordable?
+```mermaid
+flowchart TD
+    A[Can it work?] --> B[Can it stream?]
+    B --> C[Can streaming survive failures?]
+    C --> D[Can scarce GPU capacity absorb bursts?]
+    D --> E[What happens under sustained overload?]
+    E --> F[Can GPU utilization stay high?]
+    F --> G[Can tenants share it fairly?]
+    G --> H[Can long conversations remain affordable?]
 ```
 
 每解决一个问题，再问：
@@ -2959,3 +2636,18 @@ Cancellation:
 disconnect != cancel
 explicit cancel reclaims GPU
 ```
+
+## Candidate 作答顺序：从 HLD 到 Senior Deep Dive
+
+| 阶段 | 说明什么 | 必须讲清的取舍 |
+|---|---|---|
+| 1. Scope / NFR | LLM 是 black box；支持对话、历史和上下文；优化 TTFT、可用性和 GPU 使用 | 不把时间花在训练、多模态等 out-of-scope 内容 |
+| 2. 基础架构 | Client → Chat Service → DB / Inference Service | Chat tier 与 GPU tier 分开扩容 |
+| 3. Streaming | POST 创建消息和 Run，SSE 观察生成过程 | SSE 单向推送；WebSocket 也可行，但解释选择理由 |
+| 4. 断线恢复 | Worker 写 token delta 到 Redis Stream，客户端按 sequence 恢复 | Stream 只做短期 replay；Postgres 保存最终 Message |
+| 5. GPU 调度 | 有界队列、admission control、continuous batching | 队列吸收突发，不会创造容量；批量吞吐和 TTFT 有冲突 |
+| 6. 公平与成本 | 每用户并发数、token quota、tier-aware weighted scheduling | 避免 noisy neighbor，也防止低优先级请求长期饥饿 |
+| 7. 长对话 | Prefix/KV cache + rolling summary | Cache 降低重复计算；Summary 控制上下文长度但有信息损失 |
+| 8. 故障与取消 | 显式取消 Run；浏览器断线不等于取消 | 区分 transport failure、inference failure 和用户意图 |
+
+一个好用的 Senior 回答句式是：**“这个机制解决 X；但在 Y 场景下仍会失败 / 带来代价，因此我会用 Z 缓解，并用指标 M 验证。”**例如：“Redis Stream 解决短暂断线后的 token replay，但不保证 GPU execution 能从崩溃点精确续跑；因此需要区分 stream 恢复与 inference 重试。”

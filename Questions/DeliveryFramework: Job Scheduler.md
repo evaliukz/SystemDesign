@@ -7,6 +7,17 @@
 > Worker 挂了靠Visibility Timeout 重新派活；
 > 因为可能重复执行，所以 Task 必须Idempotent。**
 
+## 先看懂这道题：四个名词
+
+| 名词 | 初学者可以这样理解 | 例子 |
+|---|---|---|
+| Task | 可执行的工作类型或处理逻辑 | `send_email` |
+| Job | 用户保存的一条计划 | “每天上午 10 点发日报” |
+| Execution | 某一次实际运行 | “周一上午 10 点的日报” |
+| Run/attempt | 某次执行的尝试次数；失败重试时可能有多次 | 第一次 Worker 崩溃，第二次重新执行 |
+
+本文按“先按时找到工作，再可靠地交给 Worker，最后处理失败和重复”这条因果链展开。面试回答时，先讲方案解决什么问题，再讲它的限制和补救方式。
+
 ## 1. Requirements
 
 ### Functional
@@ -32,12 +43,11 @@
 
 Recurring job 例如"每天 10 点发报告"只有一个 Job definition，但每天都有一个具体 Execution：
 
-``` text
-Job: Daily Report at 10 AM
-          ↓
-Mon 10:00 Execution
-Tue 10:00 Execution
-Wed 10:00 Execution
+```mermaid
+flowchart TD
+    A[Job definition: Daily Report at 10 AM] --> B[Mon 10:00 Execution]
+    A --> C[Tue 10:00 Execution]
+    A --> D[Wed 10:00 Execution]
 ```
 
 所以：
@@ -73,16 +83,15 @@ Executions table
 time_bucket = (execution_time // 3600) * 3600
 ```
 
+例如，若 execution time 是 `10:17:23`，按小时分桶后会落在 `10:00` 这个 bucket。Watcher 查询当前和下一个时间 bucket，就能找到近期任务，而不必扫描所有未来日期。
+
 查询 upcoming jobs 只需 current/next bucket。
 
 但 10K jobs/sec 时，当前小时的 writes 全打到同一个 bucket，会形成：
 
-``` text
-Current Hour
-    ↓
-Same Partition
-    ↓
-🔥 Hot Partition
+```mermaid
+flowchart TD
+    A[Current Hour] --> B[Same Partition] --> C[🔥 Hot Partition]
 ```
 
 解决：**Write Sharding**
@@ -98,15 +107,17 @@ Same Partition
 
 **记忆：Time bucket 优化读；Write sharding 解决它制造的写热点。**
 
+具体来说，写入时可按 job ID 或随机数选择 `shard_0` 到 `shard_N`；查询一个小时的任务时，把这些 shard 并行读出，再按 `execution_time` 合并排序。分片数越多，写入越分散，但读取时需要 fan-out 到更多分片，二者需要权衡。
+
 ------------------------------------------------------------------------
 
 ## 4. 为什么不能每 2 秒 Poll DB？
 
 为了 ±2 秒 precision，直觉方案是：
 
-``` text
-Every 2 seconds
-→ query DB for due jobs
+```mermaid
+flowchart LR
+    A[Every 2 seconds] --> B[Query DB for due jobs]
 ```
 
 但 10K jobs/sec 意味着一次可能处理约 20K jobs，还包括 DB latency、network、serialization、dispatch 和 worker startup。
@@ -135,16 +146,10 @@ Watcher 周期性查询：
 
 Watcher 把这些 executions 放进支持 delayed delivery 的 Queue：
 
-``` text
-Executions DB
-      ↓
-    Watcher
-      ↓
- jobs due soon
-      ↓
-Delayed Message Queue
-      ↓
-    Workers
+```mermaid
+flowchart TD
+    A[Executions DB] --> B[Watcher]
+    B --> C[Jobs due soon] --> D[Delayed Message Queue] --> E[Workers]
 ```
 
 核心：
@@ -158,14 +163,10 @@ Delayed Message Queue
 
 假设现在 10:00，job 要 10:03 执行：
 
-``` text
-send message with ~180 sec delay
-       ↓
-message exists but invisible
-       ↓
-10:03 becomes visible
-       ↓
-Worker receives it
+```mermaid
+flowchart TD
+    A[Send message with ~180 sec delay] --> B[Message exists but is invisible]
+    B --> C[10:03: message becomes visible] --> D[Worker receives it]
 ```
 
 材料中的设计提前约 5 分钟把 jobs 搬到 SQS，而 SQS Delivery Delay 最长 15
@@ -180,10 +181,11 @@ job，等下次 Watcher 就晚了。
 
 所以：
 
-``` text
-scheduled_time < now + scheduling_window
-        ↓
-directly enqueue to SQS with delay
+```mermaid
+flowchart TD
+    A{scheduled_time < now + scheduling_window?}
+    A -->|Yes| B[Enqueue directly to SQS with delay]
+    A -->|No| C[Keep in DB until Watcher picks it up]
 ```
 
 否则留在 DB，等 Watcher 搬运。
@@ -192,16 +194,11 @@ directly enqueue to SQS with delay
 
 ## 7. Worker Execution
 
-``` text
-SQS
- ↓
-Worker receives message
- ↓
-Execute Task
- ↓
-Update Execution Status
- ↓
-Delete message on success
+```mermaid
+flowchart TD
+    A[SQS] --> B[Worker receives message] --> C[Execute Task]
+    C --> D[Update Execution Status]
+    D -->|Success| E[Delete message]
 ```
 
 常见 status：
@@ -227,22 +224,17 @@ high-volume 下成本可能更高。
 
 Worker 还活着，并明确知道 task 报错：
 
-``` text
-try execute
-   ↓
-exception
-   ↓
-log
-update RETRYING
-retry with exponential backoff
+```mermaid
+flowchart TD
+    A[Try execute] --> B[Exception] --> C[Log]
+    C --> D[Update RETRYING] --> E[Retry with exponential backoff]
 ```
 
 例如：
 
-``` text
-Retry 1 → 5s
-Retry 2 → 25s
-Retry 3 → 125s
+```mermaid
+flowchart TD
+    A[Retry 1 after 5s] --> B[Retry 2 after 25s] --> C[Retry 3 after 125s]
 ```
 
 超过 retry limit：
@@ -255,12 +247,9 @@ FAILED / DLQ
 
 更难的是：
 
-``` text
-Worker receives Job
-       ↓
-starts processing
-       ↓
-💥 Worker crashes
+```mermaid
+flowchart TD
+    A[Worker receives Job] --> B[Starts processing] --> C[💥 Worker crashes]
 ```
 
 Worker 已经死了，所以没机会报告 failure。
@@ -274,12 +263,9 @@ Worker 已经死了，所以没机会报告 failure。
 
 # 9. Approach 1 --- Worker Health Checks
 
-``` text
-Monitoring Service
-      ↓
-GET /health
-      ↓
-Thousands of Workers
+```mermaid
+flowchart TD
+    A[Monitoring Service] --> B[GET /health] --> C[Thousands of Workers]
 ```
 
 连续几次 health check 不响应，就认为 worker failed 并重新分配 job。
@@ -307,17 +293,16 @@ lease_until = 10:30:15
 
 Worker 还在运行就不断续租：
 
-``` text
-10:30:00
-→ extend lease to 10:30:30
+```mermaid
+flowchart LR
+    A[10:30:00] --> B[Extend lease to 10:30:30]
 ```
 
 Worker crash：
 
-``` text
-heartbeat stops
-→ lease expires
-→ Worker B can acquire Job
+```mermaid
+flowchart TD
+    A[Heartbeat stops] --> B[Lease expires] --> C[Worker B can acquire Job]
 ```
 
 这叫：
@@ -334,15 +319,10 @@ Temporary Ownership + Expiration
     expiration。
 3.  **Network partition**：
 
-``` text
-Worker A still executing
-but cannot reach DB to renew
-        ↓
-lease expires
-        ↓
-Worker B acquires job
-        ↓
-A and B may both execute
+```mermaid
+flowchart TD
+    A[Worker A still executing but cannot reach DB to renew] --> B[Lease expires]
+    B --> C[Worker B acquires job] --> D[A and B may both execute]
 ```
 
 所以 lease 并不能神奇地提供 exactly-once。
@@ -355,33 +335,25 @@ A and B may both execute
 
 > **SQS 已经替我们实现了类似 Job Lease 的机制。**
 
-``` text
-Message visible
-      ↓
-Worker A receives it
-      ↓
-Message becomes invisible
-      ↓
-Worker A owns processing window
+```mermaid
+flowchart TD
+    A[Message visible] --> B[Worker A receives it]
+    B --> C[Message becomes invisible] --> D[Worker A owns processing window]
 ```
 
 成功：
 
-``` text
-execute successfully
-→ delete message
+```mermaid
+flowchart LR
+    A[Execute successfully] --> B[Delete message]
 ```
 
 Worker crash：
 
-``` text
-message not deleted
-      ↓
-visibility timeout expires
-      ↓
-message visible again
-      ↓
-Worker B retries
+```mermaid
+flowchart TD
+    A[Message not deleted] --> B[Visibility timeout expires]
+    B --> C[Message visible again] --> D[Worker B retries]
 ```
 
 不用额外维护： - worker health polling - DB lease table - lease-expiry
@@ -400,31 +372,26 @@ Job duration = 5 min
 
 如果不续：
 
-``` text
-30 sec later
-→ message visible
-→ Worker B may start same job
+```mermaid
+flowchart LR
+    A[30 sec later] --> B[Message visible] --> C[Worker B may start same job]
 ```
 
 所以 Worker A 定期：
 
-``` text
-every ~15 sec
-→ ChangeMessageVisibility()
-→ extend timeout
+```mermaid
+flowchart LR
+    A[Every ~15 sec] --> B[ChangeMessageVisibility()] --> C[Extend timeout]
 ```
 
 这就是 **heartbeat**。
 
-``` text
-Worker alive
-→ heartbeat
-→ keep extending lease
-
-Worker crashes
-→ heartbeat stops
-→ timeout expires
-→ another worker retries
+```mermaid
+flowchart TD
+    A{Worker state}
+    A -->|Alive| B[Heartbeat] --> C[Keep extending lease]
+    A -->|Crashes| D[Heartbeat stops] --> E[Timeout expires]
+    E --> F[Another worker retries]
 ```
 
 ### 为什么不直接设 10 分钟 timeout？
@@ -480,18 +447,12 @@ Senior 面试回答：
 
 考虑最关键的 failure window：
 
-``` text
-Worker A receives Job
-       ↓
-performs side effect successfully
-       ↓
-💥 crashes BEFORE deleting SQS message
-       ↓
-visibility timeout expires
-       ↓
-Worker B receives same Job
-       ↓
-executes again
+```mermaid
+flowchart TD
+    A[Worker A receives Job] --> B[Performs side effect successfully]
+    B --> C[Crashes before deleting SQS message]
+    C --> D[Visibility timeout expires]
+    D --> E[Worker B receives same Job] --> F[Executes again]
 ```
 
 Queue 无法知道 A 是：
@@ -551,9 +512,9 @@ PAID
 
 ## A. 什么都不做
 
-``` text
-receive duplicate
-→ execute again
+```mermaid
+flowchart LR
+    A[Receive duplicate] --> B[Execute again]
 ```
 
 欢迎邮件会发多封，转账可能转多次。现实系统通常不可接受。
@@ -562,10 +523,11 @@ receive duplicate
 
 执行前：
 
-``` text
-Have I processed execution_id X?
- ├─ Yes → Skip
- └─ No  → Execute
+```mermaid
+flowchart TD
+    A{Processed execution_id X?}
+    A -->|Yes| B[Skip]
+    A -->|No| C[Execute]
 ```
 
 可以用：
@@ -595,17 +557,16 @@ job123-20260913T100000
 
 第一次：
 
-``` text
-perform payment
-→ store result for key
+```mermaid
+flowchart LR
+    A[Perform payment] --> B[Store result for key]
 ```
 
 重试：
 
-``` text
-same key
-→ return previous result
-→ don't charge again
+```mermaid
+flowchart LR
+    A[Same key] --> B[Return previous result] --> C[Do not charge again]
 ```
 
 也尽量把：
@@ -628,16 +589,11 @@ set counter to X
 
 Senior 面试最值得掌握的是这条链，而不是背 SQS API：
 
-``` text
-Worker can crash
-      ↓
-Need Retry
-      ↓
-Retry can duplicate execution
-      ↓
-At-Least-Once
-      ↓
-Need Idempotency
+```mermaid
+flowchart TD
+    A[Worker can crash] --> B[Need retry]
+    B --> C[Retry can duplicate execution]
+    C --> D[At-least-once] --> E[Need idempotency]
 ```
 
 也就是：
@@ -649,101 +605,45 @@ Need Idempotency
 
 # 18. Final Architecture
 
-``` text
-Client
-  ↓
-API Gateway
-  ↓
-Scheduler Service
-  ↓
-┌───────────────────────────────┐
-│ Job Store / DynamoDB          │
-│                               │
-│ Jobs                          │
-│ - jobId                       │
-│ - userId                      │
-│ - taskId                      │
-│ - params                      │
-│ - schedule                    │
-│                               │
-│ Executions                    │
-│ - time bucket + write shard   │
-│ - execution time              │
-│ - jobId                       │
-│ - status                      │
-│ - attempt                     │
-└──────────────┬────────────────┘
-               ↓
-            Watcher
-     polls executions due soon
-               ↓
-        ┌───────────────┐
-        │ SQS           │
-        │ Delivery Delay│
-        │ Visibility    │
-        │ Retry/Backoff │
-        │ DLQ           │
-        └──────┬────────┘
-               ↓
-          Worker Pool
-       ↙       ↓       ↘
-   Worker    Worker    Worker
-               ↓
-        Execute Task
-               ↓
-       Downstream Service
-       + Idempotency Key
-               ↓
-       Update Execution Status
+```mermaid
+flowchart TD
+    A[Client] --> B[API Gateway] --> C[Scheduler Service]
+    C --> D[(Job Store / DynamoDB<br/>Jobs + Executions<br/>time bucket + write shard)]
+    D --> E[Watcher: polls executions due soon]
+    E --> F[SQS<br/>Delivery Delay · Visibility · Retry/Backoff · DLQ]
+    F --> G[Worker Pool]
+    G --> H[Execute Task]
+    H --> I[Downstream Service<br/>Idempotency Key]
+    I --> J[Update Execution Status]
 ```
 
 Query side：
 
-``` text
-Client
- ↓
-Query Service
- ↓
-Executions GSI
-(user_id + execution_time)
+```mermaid
+flowchart TD
+    A[Client] --> B[Query Service]
+    B --> C[Executions GSI<br/>user_id + execution_time]
 ```
 
 ------------------------------------------------------------------------
 
 # 19. End-to-End Lifecycle
 
-``` text
-1. User creates Job
-        ↓
-2. Persist Job definition
-        ↓
-3. Create Execution instance
-        ↓
-4. Future execution remains durable in DB
-        ↓
-5. Watcher finds executions due within ~5 min
-        ↓
-6. Send to SQS with Delivery Delay
-        ↓
-7. At scheduled time message becomes visible
-        ↓
-8. Worker receives it
-        ↓
-9. Visibility Timeout starts
-        ↓
-10. Long job periodically heartbeats
-        ↓
-11. Execute with idempotency key
-        ↓
-Success:
-  update COMPLETED → delete message
-
-Visible Failure:
-  RETRYING → exponential backoff → FAILED/DLQ
-
-Invisible Failure:
-  heartbeat stops → visibility expires
-  → message visible → another worker retries
+```mermaid
+flowchart TD
+    A[User creates Job] --> B[Persist Job definition]
+    B --> C[Create Execution instance]
+    C --> D[Future execution remains durable in DB]
+    D --> E[Watcher finds executions due within ~5 min]
+    E --> F[Send to SQS with Delivery Delay]
+    F --> G[At scheduled time, message becomes visible]
+    G --> H[Worker receives it; Visibility Timeout starts]
+    H --> I[Long job periodically heartbeats]
+    I --> J[Execute with idempotency key]
+    J -->|Success| K[Update COMPLETED; delete message]
+    J -->|Visible failure| L[RETRYING → exponential backoff → FAILED / DLQ]
+    H -->|Invisible failure| M[Heartbeat stops; visibility expires]
+    M --> N[Message visible; another worker retries]
 ```
 
 ------------------------------------------------------------------------
@@ -774,51 +674,31 @@ Invisible Failure:
 
 这体现 Senior-level 思路：
 
-``` text
-Requirement
-   ↓
-Failure Mode
-   ↓
-Design Mechanism
-   ↓
-New Failure Mode introduced
-   ↓
-Mitigation
+```mermaid
+flowchart TD
+    A[Requirement] --> B[Failure Mode]
+    B --> C[Design Mechanism]
+    C --> D[New Failure Mode introduced]
+    D --> E[Mitigation]
 ```
 
 ------------------------------------------------------------------------
 
 # 21. Senior Interview 主线
 
-``` text
-Requirements
-   ↓
-10K jobs/sec
-2-sec precision
-At-least-once
-   ↓
-Job vs Execution
-   ↓
-Time Bucket
-   ↓
-Hot Partition
-→ Write Sharding
-   ↓
-2-sec precision problem
-   ↓
-Two-Phase Scheduler
-   ↓
-DB → Watcher → Delayed Queue
-   ↓
-Worker Failure
-   ↓
-Visibility Timeout + Heartbeat
-   ↓
-At-Least-Once
-   ↓
-Duplicate Execution
-   ↓
-Idempotency
+```mermaid
+flowchart TD
+    A[Requirements: 10K jobs/sec · 2-sec precision · at-least-once]
+    A --> B[Separate Job definition from Execution]
+    B --> C[Time Bucket]
+    C --> D[Hot Partition → Write Sharding]
+    D --> E[2-sec precision → Two-Phase Scheduler]
+    E --> F[DB → Watcher → Delayed Queue]
+    F --> G[Worker Failure]
+    G --> H[Visibility Timeout + Heartbeat]
+    H --> I[At-least-once]
+    I --> J[Duplicate Execution]
+    J --> K[Idempotency]
 ```
 
 如果你能自己把这条因果链讲出来，比单纯画出 architecture diagram 更接近
@@ -890,10 +770,9 @@ Heartbeat = renew the lease
 
 ### At-Least-Once
 
-``` text
-At-Least-Once
-→ duplicates possible
-→ Idempotency required
+```mermaid
+flowchart LR
+    A[At-Least-Once] --> B[Duplicates possible] --> C[Idempotency required]
 ```
 
 ------------------------------------------------------------------------
@@ -918,3 +797,17 @@ At-Least-Once
 > at-least-once rather than exactly-once execution, I would require task
 > handlers and downstream side effects to be idempotent, typically using
 > an execution-level idempotency key.**
+
+## 26. 从零回答的顺序
+
+如果面试时容易卡住，可以按下面顺序逐步画图，不必一开始就讲所有实现细节：
+
+| 顺序 | 先回答的问题 | 对应设计 |
+|---|---|---|
+| 1 | 用户计划的工作和某一次运行分别是什么？ | Job definition 与 Execution 分开 |
+| 2 | 如何快速找到近期到期的任务？ | Time bucket；写热点出现后加 write sharding |
+| 3 | 如何兼顾长期可靠保存和准时触发？ | DB 持久化 + Watcher + delayed queue |
+| 4 | Worker 崩溃后如何找回任务？ | Visibility timeout；长任务用 heartbeat 延长 |
+| 5 | 重新派发导致副作用执行两次怎么办？ | At-least-once + idempotency key |
+
+可以用一句话串起全程：**先保证任务不会忘，再保证到点能交付；失败时重新派发，因此业务操作要能安全重试。**
